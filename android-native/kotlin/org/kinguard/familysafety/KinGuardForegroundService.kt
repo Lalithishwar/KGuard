@@ -113,10 +113,10 @@ class KinGuardForegroundService : Service() {
         val filter = IntentFilter().apply {
             addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
         }
-        registerReceiver(gpsAndPackageReceiver, filter)
+        ContextCompat.registerReceiver(this, gpsAndPackageReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
         val pkgFilter = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") }
-        registerReceiver(gpsAndPackageReceiver, pkgFilter)
+        ContextCompat.registerReceiver(this, gpsAndPackageReceiver, pkgFilter, ContextCompat.RECEIVER_EXPORTED)
 
         // Register real-time CallLog observer if permission is granted
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {

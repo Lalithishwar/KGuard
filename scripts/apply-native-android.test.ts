@@ -77,11 +77,14 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(appGradle.includes("apply plugin: 'kotlin-android'"));
     assert.ok(appGradle.includes('play-services-location:21.3.0'));
     assert.ok(appGradle.includes("jvmTarget = '17'"));
+    assert.ok(appGradle.includes('checkReleaseBuilds false'));
 
     const manifest = fs.readFileSync(
       path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml'),
       'utf8'
     );
+    assert.ok(manifest.includes('xmlns:tools="http://schemas.android.com/tools"'));
+    assert.ok(manifest.includes('tools:ignore="ProtectedPermissions"'));
     for (const perm of REQUIRED_ANDROID_PERMISSIONS) {
       assert.ok(manifest.includes(perm), `Manifest should declare ${perm}`);
     }

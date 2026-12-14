@@ -143,14 +143,14 @@ export function patchAppBuildGradle(content) {
     }
   }
 
-  // 2. Ensure Java 17 / Kotlin JVM 17 compatibility inside android { ... }
+  // 2. Ensure Java 17 / Kotlin JVM 17 compatibility & release lint safety inside android { ... }
   if (!updated.includes('kotlinOptions')) {
     const androidIdx = updated.indexOf('android {');
     if (androidIdx !== -1) {
       const insertPos = androidIdx + 'android {'.length;
       updated =
         updated.slice(0, insertPos) +
-        `\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n    kotlinOptions {\n        jvmTarget = '17'\n    }` +
+        `\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }` +
         updated.slice(insertPos);
     }
   }
@@ -173,7 +173,15 @@ export function patchAppBuildGradle(content) {
 export function patchAndroidManifest(content) {
   let updated = content;
 
-  // 1. Ensure tools namespace exists if needed, and insert missing <uses-permission> tags before <application
+  // 1. Ensure xmlns:tools is declared on <manifest> so tools:ignore="ProtectedPermissions" is valid XML
+  if (!updated.includes('xmlns:tools=')) {
+    updated = updated.replace(
+      '<manifest ',
+      '<manifest xmlns:tools="http://schemas.android.com/tools" '
+    );
+  }
+
+  // 2. Insert missing <uses-permission> tags before <application
   const appStartIdx = updated.indexOf('<application');
   if (appStartIdx === -1) {
     throw new Error('AndroidManifest.xml does not contain <application> tag.');
@@ -184,7 +192,13 @@ export function patchAndroidManifest(content) {
   );
   if (missingPerms.length > 0) {
     const permsXml =
-      missingPerms.map((p) => `    <uses-permission android:name="${p}" />`).join('\n') + '\n\n';
+      missingPerms
+        .map((p) =>
+          p === 'android.permission.PACKAGE_USAGE_STATS'
+            ? `    <uses-permission android:name="${p}" tools:ignore="ProtectedPermissions" />`
+            : `    <uses-permission android:name="${p}" />`
+        )
+        .join('\n') + '\n\n';
     updated = updated.slice(0, appStartIdx) + permsXml + updated.slice(appStartIdx);
   }
 

@@ -17,11 +17,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: "22"
 
       - name: Setup Java 17 (Android Gradle JDK)
         uses: actions/setup-java@v4
@@ -33,7 +32,7 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install web dependencies
-        run: npm ci || npm install
+        run: npm install --legacy-peer-deps
 
       - name: Build production web app
         run: npm run build
@@ -42,7 +41,7 @@ jobs:
 
       - name: Add Capacitor Android & inject KinGuard Native Kotlin services
         run: |
-          npm install --no-save @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
+          npm install --no-save --legacy-peer-deps @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
           if [ ! -d "android" ]; then
             npx cap add android
           fi
@@ -53,12 +52,16 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Zipalign & Sign Installable KinGuard.apk
         run: |
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -f "android/app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+            UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          else
+            UNSIGNED_APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          fi
           ALIGNED_APK="android/app/build/outputs/apk/release/KinGuard-aligned.apk"
           SIGNED_APK="KinGuard.apk"
 
