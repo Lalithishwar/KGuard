@@ -1,0 +1,1216 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1: Global Safety Net — default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Reusable Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPairingId(id) {
+      return id is string && id.size() == 32 && id.matches('^[a-f0-9]{32}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidOptionalSafeZone(data) {
+      return (
+        (!('safeZoneName' in data) || (data.safeZoneName is string && data.safeZoneName.size() <= 60)) &&
+        (!('safeZoneLat' in data) || (data.safeZoneLat is number && data.safeZoneLat >= -90 && data.safeZoneLat <= 90)) &&
+        (!('safeZoneLng' in data) || (data.safeZoneLng is number && data.safeZoneLng >= -180 && data.safeZoneLng <= 180)) &&
+        (!('safeZoneRadiusMeters' in data) || (data.safeZoneRadiusMeters is number && data.safeZoneRadiusMeters >= 50 && data.safeZoneRadiusMeters <= 10000))
+      );
+    }
+
+    function isValidOptionalOsControls(data) {
+      return (
+        (!('instantLockUntilMs' in data) || (data.instantLockUntilMs is number && data.instantLockUntilMs >= 0 && data.instantLockUntilMs <= 9999999999999)) &&
+        (!('uninstallLockRequired' in data) || data.uninstallLockRequired is bool)
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 2: Validation Blueprints (called on EVERY create and update)
+    // -------------------------------------------------------------------------
+    function isValidPairing(data) {
+      return data.keys().hasAll([
+          'parentUid',
+          'parentLabel',
+          'childUid',
+          'childLabel',
+          'codeHint',
+          'status',
+          'allowLocation',
+          'allowContacts',
+          'allowRing',
+          'allowCheckIn',
+          'allowAppUsage',
+          'allowMessages',
+          'allowFolders',
+          'tamperLockEnabled',
+          'guardianPinHash',
+          'dailyScreenLimitMinutes',
+          'bedtimeStart',
+          'bedtimeEnd',
+          'stopRequestAtMs',
+          'batteryLevel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'parentUid',
+          'parentLabel',
+          'childUid',
+          'childLabel',
+          'codeHint',
+          'status',
+          'allowLocation',
+          'allowContacts',
+          'allowRing',
+          'allowCheckIn',
+          'allowAppUsage',
+          'allowMessages',
+          'allowFolders',
+          'tamperLockEnabled',
+          'guardianPinHash',
+          'dailyScreenLimitMinutes',
+          'bedtimeStart',
+          'bedtimeEnd',
+          'stopRequestAtMs',
+          'batteryLevel',
+          'safeZoneName',
+          'safeZoneLat',
+          'safeZoneLng',
+          'safeZoneRadiusMeters',
+          'instantLockUntilMs',
+          'uninstallLockRequired',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.parentUid is string && data.parentUid.size() >= 1 && data.parentUid.size() <= 128 && data.parentUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.parentLabel is string && data.parentLabel.size() >= 1 && data.parentLabel.size() <= 60 &&
+        data.childUid is string && data.childUid.size() <= 128 && (data.childUid == '' || data.childUid.matches('^[a-zA-Z0-9_\\-]+$')) &&
+        data.childLabel is string && data.childLabel.size() <= 60 &&
+        data.codeHint is string && data.codeHint.size() == 2 && data.codeHint.matches('^[0-9]{2}$') &&
+        data.status in ['waiting', 'paired', 'revoked'] &&
+        data.allowLocation is bool &&
+        data.allowContacts is bool &&
+        data.allowRing is bool &&
+        data.allowCheckIn is bool &&
+        data.allowAppUsage is bool &&
+        data.allowMessages is bool &&
+        data.allowFolders is bool &&
+        data.tamperLockEnabled is bool &&
+        data.guardianPinHash is string && data.guardianPinHash.size() <= 32 && (data.guardianPinHash == '' || data.guardianPinHash.matches('^[a-f0-9]{32}$')) &&
+        data.dailyScreenLimitMinutes is number && data.dailyScreenLimitMinutes >= 0 && data.dailyScreenLimitMinutes <= 1440 &&
+        data.bedtimeStart is string && data.bedtimeStart.size() <= 5 &&
+        data.bedtimeEnd is string && data.bedtimeEnd.size() <= 5 &&
+        data.stopRequestAtMs is number && data.stopRequestAtMs >= 0 &&
+        data.batteryLevel is number && data.batteryLevel >= -1 && data.batteryLevel <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isValidOptionalSafeZone(data) &&
+        isValidOptionalOsControls(data);
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['lat', 'lng', 'accuracyMeters', 'speedMps', 'source', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['lat', 'lng', 'accuracyMeters', 'speedMps', 'source', 'updatedByUid', 'updatedAt']) &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 50000 &&
+        data.speedMps is number && data.speedMps >= -1 && data.speedMps <= 500 &&
+        data.source in ['gps', 'manual'] &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 && data.updatedByUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll(['name', 'phone', 'relation', 'addedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'phone', 'relation', 'addedByUid', 'createdAt', 'updatedAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 32 &&
+        data.relation is string && data.relation.size() >= 1 && data.relation.size() <= 40 &&
+        data.addedByUid is string && data.addedByUid.size() >= 1 && data.addedByUid.size() <= 128 && data.addedByUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSignal(data) {
+      return data.keys().hasAll(['type', 'senderRole', 'senderUid', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['type', 'senderRole', 'senderUid', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        data.type in ['ring', 'location_request', 'checkin', 'sos', 'app_installed', 'tamper', 'safety_message', 'unknown_caller', 'stream_request'] &&
+        data.senderRole in ['parent', 'child'] &&
+        data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.message is string && data.message.size() <= 200 &&
+        data.status in ['active', 'acknowledged'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedApp(data) {
+      return data.keys().hasAll([
+          'packageName',
+          'name',
+          'category',
+          'minutesUsedToday',
+          'dailyLimitMinutes',
+          'isHidden',
+          'isNewlyInstalled',
+          'installedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'packageName',
+          'name',
+          'category',
+          'minutesUsedToday',
+          'dailyLimitMinutes',
+          'isHidden',
+          'isNewlyInstalled',
+          'installedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 120 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.category in ['Social', 'Games', 'Video', 'Education', 'Messaging', 'Browser', 'Other'] &&
+        data.minutesUsedToday is number && data.minutesUsedToday >= 0 && data.minutesUsedToday <= 1440 &&
+        data.dailyLimitMinutes is number && data.dailyLimitMinutes >= 0 && data.dailyLimitMinutes <= 1440 &&
+        data.isHidden is bool &&
+        data.isNewlyInstalled is bool &&
+        data.installedAtMs is number && data.installedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMonitoredMessage(data) {
+      return data.keys().hasAll([
+          'senderName',
+          'senderHandle',
+          'appSource',
+          'body',
+          'severity',
+          'flagCategory',
+          'flagReason',
+          'reviewedByParent',
+          'receivedAtMs',
+          'expiresAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'senderName',
+          'senderHandle',
+          'appSource',
+          'body',
+          'severity',
+          'flagCategory',
+          'flagReason',
+          'reviewedByParent',
+          'receivedAtMs',
+          'expiresAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+        data.senderHandle is string && data.senderHandle.size() >= 1 && data.senderHandle.size() <= 60 &&
+        data.appSource in ['SMS', 'WhatsApp', 'Instagram', 'Telegram', 'Discord', 'Other'] &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+        data.severity in ['safe', 'medium', 'high'] &&
+        data.flagCategory in ['none', 'scam', 'threat', 'grooming', 'bullying', 'self_harm'] &&
+        data.flagReason is string && data.flagReason.size() <= 200 &&
+        data.reviewedByParent is bool &&
+        data.receivedAtMs is number && data.receivedAtMs >= 0 &&
+        data.expiresAtMs is number && data.expiresAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSharedFolder(data) {
+      return data.keys().hasAll([
+          'name',
+          'androidPath',
+          'isShared',
+          'fileCount',
+          'totalSizeMb',
+          'sampleFiles',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name',
+          'androidPath',
+          'isShared',
+          'fileCount',
+          'totalSizeMb',
+          'sampleFiles',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.androidPath is string && data.androidPath.size() >= 1 && data.androidPath.size() <= 160 &&
+        data.isShared is bool &&
+        data.fileCount is number && data.fileCount >= 0 && data.fileCount <= 100000 &&
+        data.totalSizeMb is number && data.totalSizeMb >= 0 && data.totalSizeMb <= 100000 &&
+        data.sampleFiles is list && data.sampleFiles.size() <= 20 && (data.sampleFiles.size() == 0 || data.sampleFiles[0] is string) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSharedFolderFile(data) {
+      return data.keys().hasAll([
+          'name',
+          'relativePath',
+          'mimeType',
+          'fileKind',
+          'sizeBytes',
+          'previewDataUrl',
+          'hasPreview',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name',
+          'relativePath',
+          'mimeType',
+          'fileKind',
+          'sizeBytes',
+          'previewDataUrl',
+          'hasPreview',
+          'createdAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.relativePath is string && data.relativePath.size() <= 240 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 80 &&
+        data.fileKind in ['image', 'pdf', 'video', 'audio', 'document', 'other'] &&
+        data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 5000000000 &&
+        data.previewDataUrl is string && data.previewDataUrl.size() <= 350000 &&
+        data.hasPreview is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRoutePoint(data) {
+      return data.keys().hasAll(['lat', 'lng', 'accuracyMeters', 'speedMps', 'recordedAtMs', 'createdAt']) &&
+        data.keys().hasOnly(['lat', 'lng', 'accuracyMeters', 'speedMps', 'recordedAtMs', 'createdAt']) &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 50000 &&
+        data.speedMps is number && data.speedMps >= -1 && data.speedMps <= 500 &&
+        data.recordedAtMs is number && data.recordedAtMs >= 0 && data.recordedAtMs <= 9999999999999 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCallLog(data) {
+      return data.keys().hasAll([
+          'phoneNumber',
+          'callerName',
+          'direction',
+          'durationSec',
+          'calledAtMs',
+          'isUnknownCaller',
+          'riskLevel',
+          'riskReason',
+          'trustedByParent',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'phoneNumber',
+          'callerName',
+          'direction',
+          'durationSec',
+          'calledAtMs',
+          'isUnknownCaller',
+          'riskLevel',
+          'riskReason',
+          'trustedByParent',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.phoneNumber is string && data.phoneNumber.size() >= 1 && data.phoneNumber.size() <= 32 &&
+        data.callerName is string && data.callerName.size() <= 80 &&
+        data.direction in ['incoming', 'outgoing', 'missed', 'rejected'] &&
+        data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 86400 &&
+        data.calledAtMs is number && data.calledAtMs >= 0 && data.calledAtMs <= 9999999999999 &&
+        data.isUnknownCaller is bool &&
+        data.riskLevel in ['safe', 'medium', 'high'] &&
+        data.riskReason is string && data.riskReason.size() <= 200 &&
+        data.trustedByParent is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppNotification(data) {
+      return data.keys().hasAll([
+          'appName',
+          'packageName',
+          'title',
+          'body',
+          'severity',
+          'flagCategory',
+          'flagReason',
+          'postedAtMs',
+          'expiresAtMs',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'appName',
+          'packageName',
+          'title',
+          'body',
+          'severity',
+          'flagCategory',
+          'flagReason',
+          'postedAtMs',
+          'expiresAtMs',
+          'createdAt'
+        ]) &&
+        data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 60 &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 120 &&
+        data.title is string && data.title.size() <= 120 &&
+        data.body is string && data.body.size() <= 500 &&
+        data.severity in ['safe', 'medium', 'high'] &&
+        data.flagCategory in ['none', 'scam', 'threat', 'grooming', 'bullying', 'self_harm'] &&
+        data.flagReason is string && data.flagReason.size() <= 200 &&
+        data.postedAtMs is number && data.postedAtMs >= 0 && data.postedAtMs <= 9999999999999 &&
+        data.expiresAtMs is number && data.expiresAtMs >= 0 && data.expiresAtMs <= 9999999999999 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidLiveStream(data) {
+      return data.keys().hasAll([
+          'mode',
+          'status',
+          'requestedByUid',
+          'offerSdp',
+          'answerSdp',
+          'parentIceCandidates',
+          'childIceCandidates',
+          'cameraFacing',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'mode',
+          'status',
+          'requestedByUid',
+          'offerSdp',
+          'answerSdp',
+          'parentIceCandidates',
+          'childIceCandidates',
+          'cameraFacing',
+          'updatedAt'
+        ]) &&
+        data.mode in ['screen', 'camera', 'audio'] &&
+        data.status in ['idle', 'requested', 'connecting', 'live', 'ended'] &&
+        data.requestedByUid is string && data.requestedByUid.size() <= 128 && (data.requestedByUid == '' || data.requestedByUid.matches('^[a-zA-Z0-9_\\-]+$')) &&
+        data.offerSdp is string && data.offerSdp.size() <= 16000 &&
+        data.answerSdp is string && data.answerSdp.size() <= 16000 &&
+        data.parentIceCandidates is list && data.parentIceCandidates.size() <= 40 && (data.parentIceCandidates.size() == 0 || data.parentIceCandidates[0] is string) &&
+        data.childIceCandidates is list && data.childIceCandidates.size() <= 40 && (data.childIceCandidates.size() == 0 || data.childIceCandidates[0] is string) &&
+        data.cameraFacing in ['environment', 'user'] &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /pairings/{pairingId}
+    // -------------------------------------------------------------------------
+    match /pairings/{pairingId} {
+      allow get: if isSignedIn() && isValidPairingId(pairingId) && (
+        existing().parentUid == request.auth.uid ||
+        existing().childUid == request.auth.uid ||
+        existing().status == 'waiting'
+      );
+
+      allow list: if isSignedIn() && (
+        existing().parentUid == request.auth.uid ||
+        existing().childUid == request.auth.uid
+      );
+
+      allow create: if isVerified() &&
+        isValidPairingId(pairingId) &&
+        isValidPairing(incoming()) &&
+        incoming().parentUid == request.auth.uid &&
+        incoming().childUid == '' &&
+        incoming().status == 'waiting' &&
+        incoming().allowLocation == false &&
+        incoming().allowContacts == false &&
+        incoming().allowRing == false &&
+        incoming().allowCheckIn == false &&
+        incoming().allowAppUsage == false &&
+        incoming().allowMessages == false &&
+        incoming().allowFolders == false &&
+        incoming().stopRequestAtMs == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidPairingId(pairingId) &&
+        isValidPairing(incoming()) &&
+        existing().status != 'revoked' &&
+        incoming().parentUid == existing().parentUid &&
+        incoming().codeHint == existing().codeHint &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Child claims a waiting pairing & grants initial consent permissions
+          (
+            existing().status == 'waiting' &&
+            existing().childUid == '' &&
+            incoming().status == 'paired' &&
+            incoming().childUid == request.auth.uid &&
+            incoming().childLabel.size() >= 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'childUid',
+              'childLabel',
+              'status',
+              'allowLocation',
+              'allowContacts',
+              'allowRing',
+              'allowCheckIn',
+              'allowAppUsage',
+              'allowMessages',
+              'allowFolders',
+              'batteryLevel',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 2: Child updates own granular permissions, battery, or 24h stop cooling-off request
+          (
+            existing().status == 'paired' &&
+            existing().childUid == request.auth.uid &&
+            incoming().childUid == existing().childUid &&
+            incoming().status == 'paired' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'childLabel',
+              'allowLocation',
+              'allowContacts',
+              'allowRing',
+              'allowCheckIn',
+              'allowAppUsage',
+              'allowMessages',
+              'allowFolders',
+              'stopRequestAtMs',
+              'batteryLevel',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 3: Parent updates safe zone, screen-time limits, bedtime, tamper PIN lock, or clears stop request
+          (
+            existing().parentUid == request.auth.uid &&
+            incoming().childUid == existing().childUid &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'parentLabel',
+              'safeZoneName',
+              'safeZoneLat',
+              'safeZoneLng',
+              'safeZoneRadiusMeters',
+              'tamperLockEnabled',
+              'guardianPinHash',
+              'dailyScreenLimitMinutes',
+              'bedtimeStart',
+              'bedtimeEnd',
+              'instantLockUntilMs',
+              'uninstallLockRequired',
+              'stopRequestAtMs',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 4: Child or Parent revokes supervision (Terminal State Lock)
+          (
+            (existing().childUid == request.auth.uid || existing().parentUid == request.auth.uid) &&
+            incoming().childUid == existing().childUid &&
+            incoming().status == 'revoked' &&
+            incoming().allowLocation == false &&
+            incoming().allowContacts == false &&
+            incoming().allowRing == false &&
+            incoming().allowCheckIn == false &&
+            incoming().allowAppUsage == false &&
+            incoming().allowMessages == false &&
+            incoming().allowFolders == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'allowLocation',
+              'allowContacts',
+              'allowRing',
+              'allowCheckIn',
+              'allowAppUsage',
+              'allowMessages',
+              'allowFolders',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified() &&
+        isValidPairingId(pairingId) &&
+        existing().parentUid == request.auth.uid &&
+        existing().status == 'waiting';
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/telemetry/{telemetryId}
+      // -----------------------------------------------------------------------
+      match /telemetry/{telemetryId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(telemetryId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true
+              )
+            )
+          );
+
+        allow create, update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          telemetryId == 'live' &&
+          isValidLocation(incoming()) &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(telemetryId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/contacts/{contactId}
+      // -----------------------------------------------------------------------
+      match /contacts/{contactId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(contactId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(contactId) &&
+          isValidContact(incoming()) &&
+          incoming().addedByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true;
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(contactId) &&
+          isValidContact(incoming()) &&
+          incoming().addedByUid == existing().addedByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'relation', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(contactId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/signals/{signalId}
+      // -----------------------------------------------------------------------
+      match /signals/{signalId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(signalId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(signalId) &&
+          isValidSignal(incoming()) &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            (
+              incoming().senderRole == 'parent' &&
+              incoming().type == 'ring' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowRing == true
+            ) ||
+            (
+              incoming().senderRole == 'parent' &&
+              incoming().type == 'location_request' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true
+            ) ||
+            (
+              incoming().senderRole == 'child' &&
+              incoming().type in ['checkin', 'sos'] &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowCheckIn == true
+            ) ||
+            (
+              incoming().senderRole == 'child' &&
+              incoming().type == 'app_installed' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowAppUsage == true
+            ) ||
+            (
+              incoming().senderRole == 'child' &&
+              incoming().type == 'safety_message' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true
+            ) ||
+            (
+              incoming().senderRole == 'child' &&
+              incoming().type == 'tamper' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+            ) ||
+            (
+              incoming().senderRole == 'child' &&
+              incoming().type == 'unknown_caller' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
+            ) ||
+            (
+              incoming().senderRole == 'parent' &&
+              incoming().type == 'stream_request' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid
+            )
+          );
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(signalId) &&
+          isValidSignal(incoming()) &&
+          existing().status == 'active' &&
+          incoming().status == 'acknowledged' &&
+          incoming().type == existing().type &&
+          incoming().senderRole == existing().senderRole &&
+          incoming().senderUid == existing().senderUid &&
+          incoming().message == existing().message &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/apps/{appId}
+      // App usage analytics, new-install detection, and Family Link restrictions
+      // -----------------------------------------------------------------------
+      match /apps/{appId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(appId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowAppUsage == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowAppUsage == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(appId) &&
+          isValidTrackedApp(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowAppUsage == true;
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(appId) &&
+          isValidTrackedApp(incoming()) &&
+          incoming().packageName == existing().packageName &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowAppUsage == true && (
+            // Child updates usage time
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['minutesUsedToday', 'updatedAt'])
+            ) ||
+            // Parent sets daily limit, hides/unhides app, or marks newly installed app as reviewed
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['dailyLimitMinutes', 'isHidden', 'isNewlyInstalled', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(appId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/messages/{messageId}
+      // Scanned incoming messages: flagged safety alerts + 7-day auto-delete
+      // -----------------------------------------------------------------------
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(messageId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(messageId) &&
+          isValidMonitoredMessage(incoming()) &&
+          incoming().reviewedByParent == false &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true;
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(messageId) &&
+          isValidMonitoredMessage(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['reviewedByParent', 'expiresAtMs', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(messageId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/folders/{folderId}
+      // Child-selected Android folders shared via explicit consent
+      // -----------------------------------------------------------------------
+      match /folders/{folderId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(folderId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+              existing().isShared == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+              existing().isShared == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(folderId) &&
+          isValidSharedFolder(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true;
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(folderId) &&
+          isValidSharedFolder(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isShared', 'fileCount', 'totalSizeMb', 'sampleFiles', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(folderId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+
+        // ---------------------------------------------------------------------
+        // Nested Subcollection: /pairings/{pairingId}/folders/{folderId}/files/{fileId}
+        // Individual viewable files & compressed photo previews inside shared folders
+        // ---------------------------------------------------------------------
+        match /files/{fileId} {
+          allow get: if isSignedIn() &&
+            isValidPairingId(pairingId) &&
+            isValidId(folderId) &&
+            isValidId(fileId) &&
+            exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+                exists(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)) &&
+                get(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)).data.isShared == true
+              )
+            );
+
+          allow list: if isSignedIn() &&
+            isValidPairingId(pairingId) &&
+            isValidId(folderId) &&
+            exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+                exists(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)) &&
+                get(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)).data.isShared == true
+              )
+            );
+
+          allow create: if isVerified() &&
+            isValidPairingId(pairingId) &&
+            isValidId(folderId) &&
+            isValidId(fileId) &&
+            isValidSharedFolderFile(incoming()) &&
+            incoming().createdAt == request.time &&
+            exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true;
+
+          allow delete: if isVerified() &&
+            isValidPairingId(pairingId) &&
+            isValidId(folderId) &&
+            isValidId(fileId) &&
+            exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/routePoints/{pointId}
+      // Timestamped GPS breadcrumbs for child daily location route history
+      // -----------------------------------------------------------------------
+      match /routePoints/{pointId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(pointId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(pointId) &&
+          isValidRoutePoint(incoming()) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowLocation == true;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(pointId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/callLogs/{callId}
+      // Phone call history with automatic unknown-caller risk scoring
+      // -----------------------------------------------------------------------
+      match /callLogs/{callId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(callId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(callId) &&
+          isValidCallLog(incoming()) &&
+          incoming().trustedByParent == false &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true;
+
+        allow update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(callId) &&
+          isValidCallLog(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['trustedByParent', 'riskLevel', 'riskReason', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(callId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/notifications/{notifId}
+      // Real-time Android app notification stream synced with safety scanning
+      // -----------------------------------------------------------------------
+      match /notifications/{notifId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          isValidId(notifId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true
+            )
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true
+            )
+          );
+
+        allow create: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(notifId) &&
+          isValidAppNotification(incoming()) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowMessages == true;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          isValidId(notifId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/streams/{streamId}
+      // WebRTC P2P signaling ('active') for transparent screen, camera & audio
+      // -----------------------------------------------------------------------
+      match /streams/{streamId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          streamId == 'active' &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow create, update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          streamId == 'active' &&
+          isValidLiveStream(incoming()) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            // Parent can request/connect/end stream, but cannot force status == 'live' without child approval
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              incoming().status in ['idle', 'requested', 'connecting', 'ended']
+            ) ||
+            // Child can approve ('live'), exchange SDP/ICE, or immediately end stream
+            (
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              incoming().status in ['connecting', 'live', 'ended', 'idle']
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          streamId == 'active' &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+      }
+    }
+  }
+}

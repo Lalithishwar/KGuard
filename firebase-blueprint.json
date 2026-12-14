@@ -1,0 +1,489 @@
+{
+  "entities": {
+    "PairingSession": {
+      "title": "PairingSession",
+      "description": "A zero-trust two-device Android supervision link between a Parent device and a Child device. Document ID is a deterministic 32-char hex token derived from the 6-digit pairing code and auto-generated password.",
+      "type": "object",
+      "properties": {
+        "parentUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase UID of the parent who created the pairing."
+        },
+        "parentLabel": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Display label for the parent device (e.g. Mom's Phone)."
+        },
+        "childUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase UID of the child device once paired (empty string while waiting)."
+        },
+        "childLabel": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Display label for the child device."
+        },
+        "codeHint": {
+          "type": "string",
+          "maxLength": 6,
+          "pattern": "^[0-9]{2}$",
+          "description": "Last 2 digits of the 6-digit pairing code for parent reference without storing credentials."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "paired", "revoked"],
+          "description": "Lifecycle state of supervision. 'revoked' is terminal."
+        },
+        "allowLocation": {
+          "type": "boolean",
+          "description": "Child-granted permission for live GPS location sharing."
+        },
+        "allowContacts": {
+          "type": "boolean",
+          "description": "Child-granted permission for contacts list visibility."
+        },
+        "allowRing": {
+          "type": "boolean",
+          "description": "Child-granted permission for remote phone ring alerts."
+        },
+        "allowCheckIn": {
+          "type": "boolean",
+          "description": "Child-granted permission for SOS and safe check-in alerts."
+        },
+        "allowAppUsage": {
+          "type": "boolean",
+          "description": "Child-granted permission for app usage analytics, new-install alerts, and Family Link style time limits / app hiding."
+        },
+        "allowMessages": {
+          "type": "boolean",
+          "description": "Child-granted permission for incoming message safety scanning and 7-day auto-delete inbox."
+        },
+        "allowFolders": {
+          "type": "boolean",
+          "description": "Child-granted permission for parent visibility into explicitly selected mobile folders."
+        },
+        "tamperLockEnabled": {
+          "type": "boolean",
+          "description": "When enabled by parent, stopping supervision or disabling critical permissions requires the Parent Guardian PIN or a 24-hour parent-notified cooling-off request."
+        },
+        "guardianPinHash": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional 32-char hex SHA-256 hash of the parent Guardian PIN (empty string if unset)."
+        },
+        "dailyScreenLimitMinutes": {
+          "type": "number",
+          "description": "Parent-configured total daily screen time limit in minutes (0 means unlimited)."
+        },
+        "bedtimeStart": {
+          "type": "string",
+          "maxLength": 5,
+          "description": "Optional bedtime start time in HH:MM 24h format (empty string if off)."
+        },
+        "bedtimeEnd": {
+          "type": "string",
+          "maxLength": 5,
+          "description": "Optional bedtime end time in HH:MM 24h format (empty string if off)."
+        },
+        "stopRequestAtMs": {
+          "type": "number",
+          "description": "Optional epoch ms when child requested supervision stop without PIN (24h cooling-off window; 0 if none)."
+        },
+        "batteryLevel": {
+          "type": "number",
+          "description": "Last reported child device battery percentage (0-100, or -1 if unavailable)."
+        },
+        "safeZoneName": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Optional parent-defined safe zone label."
+        },
+        "safeZoneLat": {
+          "type": "number",
+          "description": "Optional safe zone center latitude."
+        },
+        "safeZoneLng": {
+          "type": "number",
+          "description": "Optional safe zone center longitude."
+        },
+        "safeZoneRadiusMeters": {
+          "type": "number",
+          "description": "Optional safe zone radius in meters (50-10000)."
+        },
+        "instantLockUntilMs": {
+          "type": "number",
+          "description": "Optional epoch ms until which instant study/downtime lock is active (0 if unlocked)."
+        },
+        "uninstallLockRequired": {
+          "type": "boolean",
+          "description": "Optional flag requiring Android Device Admin / Family Link uninstall lock enforcement."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when pairing was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last state update."
+        }
+      },
+      "required": [
+        "parentUid",
+        "parentLabel",
+        "childUid",
+        "childLabel",
+        "codeHint",
+        "status",
+        "allowLocation",
+        "allowContacts",
+        "allowRing",
+        "allowCheckIn",
+        "allowAppUsage",
+        "allowMessages",
+        "allowFolders",
+        "tamperLockEnabled",
+        "guardianPinHash",
+        "dailyScreenLimitMinutes",
+        "bedtimeStart",
+        "bedtimeEnd",
+        "stopRequestAtMs",
+        "batteryLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LiveLocation": {
+      "title": "LiveLocation",
+      "description": "Latest GPS coordinates published by the child device when allowLocation is true.",
+      "type": "object",
+      "properties": {
+        "lat": { "type": "number", "description": "Latitude (-90 to 90)." },
+        "lng": { "type": "number", "description": "Longitude (-180 to 180)." },
+        "accuracyMeters": { "type": "number", "description": "GPS accuracy radius in meters." },
+        "speedMps": { "type": "number", "description": "Speed in m/s (-1 if unavailable)." },
+        "source": { "type": "string", "enum": ["gps", "manual"], "description": "GPS or manual pin." },
+        "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lat", "lng", "accuracyMeters", "speedMps", "source", "updatedByUid", "updatedAt"]
+    },
+    "RoutePoint": {
+      "title": "RoutePoint",
+      "description": "Timestamped GPS breadcrumb stored for child daily location route history and timeline playback.",
+      "type": "object",
+      "properties": {
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "speedMps": { "type": "number" },
+        "recordedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lat", "lng", "accuracyMeters", "speedMps", "recordedAtMs", "createdAt"]
+    },
+    "ChildContact": {
+      "title": "ChildContact",
+      "description": "A phone contact explicitly shared by the child device during or after pairing setup.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "relation": { "type": "string", "maxLength": 40 },
+        "addedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "phone", "relation", "addedByUid", "createdAt", "updatedAt"]
+    },
+    "CallLogEntry": {
+      "title": "CallLogEntry",
+      "description": "Phone call record synced from the child device with automatic unknown-caller risk scoring.",
+      "type": "object",
+      "properties": {
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "callerName": { "type": "string", "maxLength": 80 },
+        "direction": { "type": "string", "enum": ["incoming", "outgoing", "missed", "rejected"] },
+        "durationSec": { "type": "number" },
+        "calledAtMs": { "type": "number" },
+        "isUnknownCaller": { "type": "boolean" },
+        "riskLevel": { "type": "string", "enum": ["safe", "medium", "high"] },
+        "riskReason": { "type": "string", "maxLength": 200 },
+        "trustedByParent": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "phoneNumber",
+        "callerName",
+        "direction",
+        "durationSec",
+        "calledAtMs",
+        "isUnknownCaller",
+        "riskLevel",
+        "riskReason",
+        "trustedByParent",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppNotificationEntry": {
+      "title": "AppNotificationEntry",
+      "description": "Real-time Android app notification synced via NotificationListenerService with safety classification.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "maxLength": 60 },
+        "packageName": { "type": "string", "maxLength": 120 },
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["safe", "medium", "high"] },
+        "flagCategory": {
+          "type": "string",
+          "enum": ["none", "scam", "threat", "grooming", "bullying", "self_harm"]
+        },
+        "flagReason": { "type": "string", "maxLength": 200 },
+        "postedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appName",
+        "packageName",
+        "title",
+        "body",
+        "severity",
+        "flagCategory",
+        "flagReason",
+        "postedAtMs",
+        "expiresAtMs",
+        "createdAt"
+      ]
+    },
+    "LiveStreamSession": {
+      "title": "LiveStreamSession",
+      "description": "WebRTC P2P signaling session for transparent live screen mirroring, remote camera, and one-way audio.",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["screen", "camera", "audio"] },
+        "status": { "type": "string", "enum": ["idle", "requested", "connecting", "live", "ended"] },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "offerSdp": { "type": "string", "maxLength": 16000 },
+        "answerSdp": { "type": "string", "maxLength": 16000 },
+        "parentIceCandidates": { "type": "array", "description": "Bounded list of up to 40 ICE candidate JSON strings." },
+        "childIceCandidates": { "type": "array", "description": "Bounded list of up to 40 ICE candidate JSON strings." },
+        "cameraFacing": { "type": "string", "enum": ["environment", "user"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "mode",
+        "status",
+        "requestedByUid",
+        "offerSdp",
+        "answerSdp",
+        "parentIceCandidates",
+        "childIceCandidates",
+        "cameraFacing",
+        "updatedAt"
+      ]
+    },
+    "SafetySignal": {
+      "title": "SafetySignal",
+      "description": "Real-time safety event between paired devices: ring, location request, check-in, SOS, new app install, tamper alert, flagged safety message, unknown caller alert, or stream request.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["ring", "location_request", "checkin", "sos", "app_installed", "tamper", "safety_message", "unknown_caller", "stream_request"]
+        },
+        "senderRole": { "type": "string", "enum": ["parent", "child"] },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "message": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["active", "acknowledged"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "senderRole", "senderUid", "message", "status", "createdAt", "updatedAt"]
+    },
+    "TrackedApp": {
+      "title": "TrackedApp",
+      "description": "An Android app on the child device with usage stats, new-install flag, and parent-controlled hiding or daily time limits.",
+      "type": "object",
+      "properties": {
+        "packageName": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "maxLength": 60 },
+        "category": {
+          "type": "string",
+          "enum": ["Social", "Games", "Video", "Education", "Messaging", "Browser", "Other"]
+        },
+        "minutesUsedToday": { "type": "number" },
+        "dailyLimitMinutes": { "type": "number" },
+        "isHidden": { "type": "boolean" },
+        "isNewlyInstalled": { "type": "boolean" },
+        "installedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "packageName",
+        "name",
+        "category",
+        "minutesUsedToday",
+        "dailyLimitMinutes",
+        "isHidden",
+        "isNewlyInstalled",
+        "installedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MonitoredMessage": {
+      "title": "MonitoredMessage",
+      "description": "An incoming message scanned for threats, scams, grooming, or bullying. Safe messages auto-delete after 7 days; flagged safety issues appear on the Parent first page.",
+      "type": "object",
+      "properties": {
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderHandle": { "type": "string", "maxLength": 60 },
+        "appSource": {
+          "type": "string",
+          "enum": ["SMS", "WhatsApp", "Instagram", "Telegram", "Discord", "Other"]
+        },
+        "body": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["safe", "medium", "high"] },
+        "flagCategory": {
+          "type": "string",
+          "enum": ["none", "scam", "threat", "grooming", "bullying", "self_harm"]
+        },
+        "flagReason": { "type": "string", "maxLength": 200 },
+        "reviewedByParent": { "type": "boolean" },
+        "receivedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "senderName",
+        "senderHandle",
+        "appSource",
+        "body",
+        "severity",
+        "flagCategory",
+        "flagReason",
+        "reviewedByParent",
+        "receivedAtMs",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedFolder": {
+      "title": "SharedFolder",
+      "description": "An Android storage folder explicitly shared by the child via Storage Access Framework / directory selection.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 80 },
+        "androidPath": { "type": "string", "maxLength": 160 },
+        "isShared": { "type": "boolean" },
+        "fileCount": { "type": "number" },
+        "totalSizeMb": { "type": "number" },
+        "sampleFiles": {
+          "type": "array",
+          "description": "Bounded preview list of up to 20 file names inside the granted folder."
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "androidPath",
+        "isShared",
+        "fileCount",
+        "totalSizeMb",
+        "sampleFiles",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedFolderFile": {
+      "title": "SharedFolderFile",
+      "description": "An individual file inside a child-shared Android folder, with file type classification and optional compressed preview for images/small files.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 140 },
+        "relativePath": { "type": "string", "maxLength": 240 },
+        "mimeType": { "type": "string", "maxLength": 80 },
+        "fileKind": {
+          "type": "string",
+          "enum": ["image", "pdf", "video", "audio", "document", "other"]
+        },
+        "sizeBytes": { "type": "number" },
+        "previewDataUrl": { "type": "string", "maxLength": 350000 },
+        "hasPreview": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "relativePath",
+        "mimeType",
+        "fileKind",
+        "sizeBytes",
+        "previewDataUrl",
+        "hasPreview",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/pairings/{pairingId}": {
+      "schema": { "$ref": "#/entities/PairingSession" },
+      "description": "Root supervision pairing document linking one parent UID and one child UID."
+    },
+    "/pairings/{pairingId}/telemetry/{telemetryId}": {
+      "schema": { "$ref": "#/entities/LiveLocation" },
+      "description": "Live GPS location telemetry document ('live') controlled by child allowLocation permission."
+    },
+    "/pairings/{pairingId}/routePoints/{pointId}": {
+      "schema": { "$ref": "#/entities/RoutePoint" },
+      "description": "Timestamped GPS breadcrumbs for child daily route history and stop detection."
+    },
+    "/pairings/{pairingId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/ChildContact" },
+      "description": "Phone contacts shared by the child device when allowContacts is granted."
+    },
+    "/pairings/{pairingId}/callLogs/{callId}": {
+      "schema": { "$ref": "#/entities/CallLogEntry" },
+      "description": "Phone call history synced from child device with unknown-caller risk analysis."
+    },
+    "/pairings/{pairingId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotificationEntry" },
+      "description": "Real-time Android app notification stream synced via NotificationListenerService."
+    },
+    "/pairings/{pairingId}/streams/{streamId}": {
+      "schema": { "$ref": "#/entities/LiveStreamSession" },
+      "description": "WebRTC P2P signaling session ('active') for transparent live screen mirror, remote camera, and one-way audio."
+    },
+    "/pairings/{pairingId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/SafetySignal" },
+      "description": "Real-time ring alerts, instant location requests, safe check-ins, SOS, new app installs, tamper alerts, flagged messages, unknown caller alerts, and stream requests."
+    },
+    "/pairings/{pairingId}/apps/{appId}": {
+      "schema": { "$ref": "#/entities/TrackedApp" },
+      "description": "Installed Android apps with daily usage minutes, new-install flags, and parent time limits / hiding."
+    },
+    "/pairings/{pairingId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MonitoredMessage" },
+      "description": "Incoming messages scanned for threats/scams; normal messages auto-delete after 7 days."
+    },
+    "/pairings/{pairingId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/SharedFolder" },
+      "description": "Mobile folders explicitly granted by the child for parent safety review."
+    },
+    "/pairings/{pairingId}/folders/{folderId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/SharedFolderFile" },
+      "description": "Individual files and viewable photo previews inside a child-granted Android folder."
+    }
+  }
+}

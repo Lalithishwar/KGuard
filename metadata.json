@@ -1,0 +1,6 @@
+{
+  "name": "KinGuard",
+  "description": "Free, consent-first two-device parental safety application with 6-digit code pairing, live GPS location tracking, contact directory visibility, remote phone ring alerts, and one-tap child supervision control.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,125 @@
+name: Build KinGuard Native Android APK
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Compile & Sign KinGuard.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Java 17 (Android Gradle JDK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install web dependencies
+        run: npm ci || npm install
+
+      - name: Build production web app
+        run: npm run build
+        env:
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+
+      - name: Add Capacitor Android & inject KinGuard Native Kotlin services
+        run: |
+          npm install --no-save @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node scripts/apply-native-android.mjs
+          npx cap sync android
+
+      - name: Build Release APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Zipalign & Sign Installable KinGuard.apk
+        run: |
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="android/app/build/outputs/apk/release/KinGuard-aligned.apk"
+          SIGNED_APK="KinGuard.apk"
+
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > release.keystore
+            KS_PASS="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"
+            KEY_ALIAS="${{ secrets.ANDROID_KEY_ALIAS }}"
+            KEY_PASS="${{ secrets.ANDROID_KEY_PASSWORD }}"
+          else
+            # Deterministic release signing key so the APK installs immediately on Android devices
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -alias kinguard \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass kinguard2026 \
+              -keypass kinguard2026 \
+              -dname "CN=KinGuard Family Safety, OU=Mobile, O=KinGuard, L=Global, S=Global, C=US"
+            KS_PASS="kinguard2026"
+            KEY_ALIAS="kinguard"
+            KEY_PASS="kinguard2026"
+          fi
+
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          ls -lh "$SIGNED_APK"
+
+      - name: Upload KinGuard.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KinGuard-Android-APK
+          path: KinGuard.apk
+          retention-days: 90
+
+      - name: Publish Direct Download Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kinguard-latest
+          name: KinGuard Native Android APK (Latest)
+          body: |
+            ### KinGuard Native Android APK (24/7 Background Edition)
+            Download `KinGuard.apk` below and install it on the child's Android phone.
+
+            **Included Native Android Services:**
+            - 24/7 Foreground GPS + Route History & Loud Remote Ring (even on Silent / Locked Screen)
+            - Auto-restart on Device Reboot (`BootReceiver`)
+            - Real-time WhatsApp / Instagram / SMS Notification Sync (`NotificationListenerService`)
+            - OS-Level App Blocker, Study/Bedtime Lock & Guardian PIN Screen (`AccessibilityService`)
+            - Uninstall Protection (`DeviceAdminReceiver`)
+            - Real-time Call Logs & Unknown Caller Alerts (`READ_CALL_LOG` ContentObserver)
+            - One-time Camera & Audio Permission (auto-connects on parent request with visible LIVE banner)
+          files: KinGuard.apk
+          overwrite_files: true
+        continue-on-error: true

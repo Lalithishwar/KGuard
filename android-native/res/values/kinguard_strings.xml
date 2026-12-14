@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kinguard_accessibility_description">Enforces parent-configured app blocks, bedtime and study lock schedules, and protects KinGuard from unauthorized uninstallation. Never reads passwords or private typing.</string>
+    <string name="kinguard_device_admin_description">Prevents unauthorized uninstallation of KinGuard Family Safety and immediately alerts the paired parent if deactivation is requested.</string>
+</resources>
