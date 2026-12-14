@@ -155,14 +155,14 @@ export function patchAppBuildGradle(content) {
     }
   }
 
-  // 3. Add Google Play Services Location for FusedLocationProviderClient
+  // 3. Add Google Play Services Location & AndroidX Core KTX for FusedLocationProviderClient & Android 14 APIs
   if (!updated.includes('play-services-location')) {
     const depsIdx = updated.lastIndexOf('dependencies {');
     if (depsIdx !== -1) {
       const insertPos = depsIdx + 'dependencies {'.length;
       updated =
         updated.slice(0, insertPos) +
-        `\n    implementation 'com.google.android.gms:play-services-location:21.3.0'` +
+        `\n    implementation 'androidx.core:core-ktx:1.13.1'\n    implementation 'com.google.android.gms:play-services-location:21.3.0'` +
         updated.slice(insertPos);
     }
   }

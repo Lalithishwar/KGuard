@@ -6,10 +6,10 @@ import android.os.Build
 import android.os.Bundle
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
-import android.webkit.WebChromeClient
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.getcapacitor.BridgeActivity
+import com.getcapacitor.BridgeWebChromeClient
 
 /**
  * KinGuard Native Android MainActivity:
@@ -30,11 +30,12 @@ class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val webView = bridge?.webView
-        if (webView != null) {
+        val capBridge = bridge
+        val webView = capBridge?.webView
+        if (capBridge != null && webView != null) {
             webView.settings.mediaPlaybackRequiresUserGesture = false
             webView.addJavascriptInterface(KinGuardNativeBridge(this), "KinGuardNative")
-            webView.webChromeClient = object : WebChromeClient() {
+            webView.webChromeClient = object : BridgeWebChromeClient(capBridge) {
                 override fun onPermissionRequest(request: PermissionRequest?) {
                     if (request == null) return
                     runOnUiThread {
