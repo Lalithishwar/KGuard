@@ -189,7 +189,11 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           : mode === 'camera'
           ? `Remote Camera (${cameraFacing === 'environment' ? 'Rear' : 'Front'})`
           : 'One-Way Surround Audio';
-      onStatusToast(`${label} requested. Waiting for ${childLabel} to approve transparent stream.`);
+      onStatusToast(
+        mode === 'screen'
+          ? `${label} requested. Waiting for ${childLabel} to tap Start Screen Mirror.`
+          : `${label} requested — waking ${childLabel} and connecting automatically via one-time permission…`
+      );
     } catch (err) {
       setStreamError(err instanceof Error ? err.message : 'Could not start stream request.');
     } finally {
@@ -237,7 +241,9 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
   const streamStatusLabel = !activeStream || activeStream.status === 'idle' || activeStream.status === 'ended'
     ? 'Ready'
     : activeStream.status === 'requested'
-    ? 'Waiting for Child Approval'
+    ? activeStream.mode === 'screen'
+      ? 'Waiting for Screen Tap'
+      : 'Auto-Connecting Child…'
     : activeStream.status === 'connecting'
     ? 'Connecting WebRTC P2P...'
     : 'LIVE STREAMING';
@@ -458,15 +464,18 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
                 <Radio className="w-6 h-6 animate-pulse" />
               </div>
               <p className="text-white font-semibold text-sm">
-                Waiting for {childLabel} to tap &ldquo;Approve &amp; Start Live Stream&rdquo;
+                {activeStream?.mode === 'screen'
+                  ? `Waiting for ${childLabel} to confirm Android Screen Mirror`
+                  : `Auto-connecting ${activeStream?.mode === 'camera' ? 'Remote Camera' : 'One-Way Surround Audio'} on ${childLabel}…`}
               </p>
               <p className="text-xs text-[#94A3B8] leading-relaxed">
-                A visible consent banner is now showing on the child&apos;s device. Once approved, the
-                encrypted WebRTC stream connects directly across any Wi-Fi or 4G/5G network.
+                {activeStream?.mode === 'screen'
+                  ? 'Android requires a 1-tap system confirmation to mirror the screen. Once tapped, encrypted WebRTC video starts immediately.'
+                  : 'Using one-time Camera & Microphone permission (no child approval tap needed). KinGuard Android APK wakes in 2–6 seconds even when minimized or locked, with a visible LIVE safety banner.'}
               </p>
               {syncMode === 'local' && (
                 <p className="text-[11px] text-[#5EEAD4] bg-[#0D6E6E]/20 border border-[#14B8A6]/30 rounded-lg px-3 py-2">
-                  Tip: Switch to <strong>Child View</strong> in the header to test approving and stopping the live stream request!
+                  Tip: Switch to <strong>Child View</strong> in the header to test auto-connecting and stopping the live stream!
                 </p>
               )}
             </div>

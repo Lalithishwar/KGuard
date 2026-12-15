@@ -102,6 +102,14 @@ jobs:
             "$ALIGNED_APK"
 
           "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          SHA1=$(keytool -list -v -keystore release.keystore -alias "$KEY_ALIAS" -storepass "$KS_PASS" | awk '/SHA1:/ {print $2; exit}')
+          SHA256=$(keytool -list -v -keystore release.keystore -alias "$KEY_ALIAS" -storepass "$KS_PASS" | awk '/SHA256:/ {print $2; exit}')
+          echo "APK_SHA1=$SHA1" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "### KinGuard.apk Signing Fingerprints (for Firebase Android App)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Package Name**: \`org.kinguard.familysafety\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **SHA-1**: \`$SHA1\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **SHA-256**: \`$SHA256\`" >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$SIGNED_APK"
 
       - name: Upload KinGuard.apk Artifact
@@ -121,14 +129,20 @@ jobs:
             ### KinGuard Native Android APK (24/7 Background Edition)
             Download `KinGuard.apk` below and install it on the child's Android phone.
 
+            **Signing Fingerprints (Optional — add in Firebase Console to unlock Native 1-Tap Google Picker):**
+            - Package: `org.kinguard.familysafety`
+            - SHA-1: `${{ env.APK_SHA1 }}`
+            - SHA-256: `${{ env.APK_SHA256 }}`
+
             **Included Native Android Services:**
+            - Native In-App Google Sign-In + In-App Custom Tab fallback (zero Android 14 crashes)
             - 24/7 Foreground GPS + Route History & Loud Remote Ring (even on Silent / Locked Screen)
+            - AirDroid-style One-Time Permission Remote Camera & One-Way Audio auto-wake
             - Auto-restart on Device Reboot (`BootReceiver`)
             - Real-time WhatsApp / Instagram / SMS Notification Sync (`NotificationListenerService`)
             - OS-Level App Blocker, Study/Bedtime Lock & Guardian PIN Screen (`AccessibilityService`)
             - Uninstall Protection (`DeviceAdminReceiver`)
             - Real-time Call Logs & Unknown Caller Alerts (`READ_CALL_LOG` ContentObserver)
-            - One-time Camera & Audio Permission (auto-connects on parent request with visible LIVE banner)
           files: KinGuard.apk
           overwrite_files: true
         continue-on-error: true

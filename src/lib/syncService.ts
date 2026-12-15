@@ -2452,7 +2452,10 @@ export async function requestLiveStream(
   await sendSafetySignal(mode, pairingId, {
     type: 'stream_request',
     senderRole: 'parent',
-    message: `Parent requested ${label}. Tap Approve on child phone to start transparent live stream.`,
+    message:
+      streamMode === 'screen'
+        ? `Parent requested ${label}. Tap Start Screen Mirror on child phone.`
+        : `Parent started ${label} (connecting automatically via one-time permission).`,
   }).catch(() => {});
 
   return nextStream;

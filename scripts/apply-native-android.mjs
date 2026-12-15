@@ -13,6 +13,9 @@ export const REQUIRED_ANDROID_PERMISSIONS = [
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_LOCATION',
   'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+  'android.permission.FOREGROUND_SERVICE_CAMERA',
+  'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+  'android.permission.USE_FULL_SCREEN_INTENT',
   'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.WAKE_LOCK',
   'android.permission.VIBRATE',
@@ -155,14 +158,14 @@ export function patchAppBuildGradle(content) {
     }
   }
 
-  // 3. Add Google Play Services Location & AndroidX Core KTX for FusedLocationProviderClient & Android 14 APIs
+  // 3. Add Google Play Services Location, Native Google Sign-In, Chrome Custom Tabs & AndroidX Core KTX
   if (!updated.includes('play-services-location')) {
     const depsIdx = updated.lastIndexOf('dependencies {');
     if (depsIdx !== -1) {
       const insertPos = depsIdx + 'dependencies {'.length;
       updated =
         updated.slice(0, insertPos) +
-        `\n    implementation 'androidx.core:core-ktx:1.13.1'\n    implementation 'com.google.android.gms:play-services-location:21.3.0'` +
+        `\n    implementation 'androidx.core:core-ktx:1.13.1'\n    implementation 'androidx.browser:browser:1.8.0'\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'com.google.android.gms:play-services-auth:21.2.0'` +
         updated.slice(insertPos);
     }
   }
@@ -202,7 +205,13 @@ export function patchAndroidManifest(content) {
     updated = updated.slice(0, appStartIdx) + permsXml + updated.slice(appStartIdx);
   }
 
-  // 3. Inject kinguard://auth deep-link intent-filter inside MainActivity for native Chrome Google Sign-In callback
+  // 3. Enable lock-screen wake flags & kinguard://auth deep-link intent-filter inside MainActivity
+  if (!updated.includes('android:showWhenLocked=')) {
+    updated = updated.replace(
+      /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*?)(\/?>)/,
+      '$1 android:showWhenLocked="true" android:turnScreenOn="true"$2'
+    );
+  }
   if (!updated.includes('android:scheme="kinguard"')) {
     const deepLinkFilter = `\n            <intent-filter>\n                <action android:name="android.intent.action.VIEW" />\n                <category android:name="android.intent.category.DEFAULT" />\n                <category android:name="android.intent.category.BROWSABLE" />\n                <data android:scheme="kinguard" android:host="auth" />\n            </intent-filter>\n`;
     const mainActRegex = /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>)([\s\S]*?)(<\/activity>)/;

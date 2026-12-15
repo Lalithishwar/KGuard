@@ -126,10 +126,33 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
     [cleanup, onStatusToast, pairingId, parentLabel, syncMode]
   );
 
+  const activeStreamRef = useRef<LiveStreamSession | null>(activeStream);
+  activeStreamRef.current = activeStream;
+  const activeCameraFacingRef = useRef<string>('');
+
+  // Re-trigger immediate auto-connect whenever KinGuardForegroundService wakes MainActivity
+  useEffect(() => {
+    const onNativeWake = () => {
+      const current = activeStreamRef.current;
+      if (
+        current &&
+        current.status === 'requested' &&
+        (current.mode === 'camera' || current.mode === 'audio') &&
+        !pcRef.current
+      ) {
+        autoAttemptedKeyRef.current = `${current.updatedAtMs}:${current.mode}:${current.cameraFacing}:wake`;
+        void startLiveStream(current, true);
+      }
+    };
+    window.addEventListener('kinguard-auto-stream-wake', onNativeWake);
+    return () => window.removeEventListener('kinguard-auto-stream-wake', onNativeWake);
+  }, [startLiveStream]);
+
   // Tear down if parent stopped the stream, auto-connect camera/audio on one-time setup, or apply Answer SDP & ICE
   useEffect(() => {
     if (!activeStream || activeStream.status === 'ended' || activeStream.status === 'idle') {
       autoAttemptedKeyRef.current = '';
+      activeCameraFacingRef.current = '';
       cleanup();
       return;
     }
@@ -144,6 +167,21 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
       autoAttemptedKeyRef.current !== attemptKey
     ) {
       autoAttemptedKeyRef.current = attemptKey;
+      activeCameraFacingRef.current = activeStream.cameraFacing;
+      void startLiveStream(activeStream, true);
+      return;
+    }
+
+    // If parent flipped Rear <-> Front camera while live, seamlessly reconnect with the new lens
+    if (
+      activeStream.mode === 'camera' &&
+      activeStream.status === 'live' &&
+      pcRef.current &&
+      activeCameraFacingRef.current &&
+      activeCameraFacingRef.current !== activeStream.cameraFacing
+    ) {
+      activeCameraFacingRef.current = activeStream.cameraFacing;
+      cleanup();
       void startLiveStream(activeStream, true);
       return;
     }

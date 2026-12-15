@@ -77,6 +77,15 @@ export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
       },
     },
     {
+      key: 'overlay',
+      title: 'Display Over Other Apps (Auto-Wake Camera & Audio)',
+      subtitle: 'Lets Remote Camera & One-Way Audio connect automatically even when child is on Instagram/YouTube or screen is locked.',
+      granted: status.overlay,
+      icon: ShieldCheck,
+      actionLabel: 'Allow Overlay',
+      action: () => openNativePermissionScreen('overlay'),
+    },
+    {
       key: 'bg_loc',
       title: '24/7 Background Location ("Allow all the time")',
       subtitle: 'Keeps live GPS & Route History running even when screen is off or app is closed.',

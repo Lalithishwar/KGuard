@@ -17,40 +17,54 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.*
 import android.provider.CallLog
+import android.provider.Settings
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
  * 24/7 Persistent Android Foreground Service (START_STICKY):
+ * - Android 14/15 crash-proof foreground service type selection (only claims LOCATION when granted).
  * - Runs continuously even when KinGuard is swiped closed or screen is OFF.
- * - Publishes high-accuracy GPS + compressed Route History every 2–5 minutes.
- * - Polls Parent commands every 10 seconds for Remote Ring (max volume ALARM stream
- *   even on Silent/DND/Locked Screen) and Instant Location fetch!
+ * - Publishes high-accuracy GPS + compressed Route History every 3 minutes.
+ * - Polls Parent commands every 6 seconds for:
+ *   1. Loud Remote Ring (max volume ALARM stream even on Silent/DND/Locked Screen)
+ *   2. Instant GPS Location fetch
+ *   3. AirDroid-style Remote Camera & One-Way Audio auto-wake (wakes MainActivity over other apps
+ *      or locked screens with visible LIVE safety banner — zero child approval taps needed!)
  * - Watches GPS toggle state & newly installed packages for instant Tamper & New-App alerts.
  * - Registers KinGuardCallLogObserver for automatic background call log syncing.
  */
 class KinGuardForegroundService : Service() {
 
     companion object {
+        private const val TAG = "KinGuardFGS"
         const val CHANNEL_PROTECTION = "kinguard_protection_channel"
         const val CHANNEL_ALARM = "kinguard_remote_ring_channel"
         const val NOTIF_ID_FOREGROUND = 1001
         const val NOTIF_ID_ALARM = 1002
+        const val NOTIF_ID_STREAM_WAKE = 1003
         const val ACTION_STOP_RING = "org.kinguard.familysafety.ACTION_STOP_RING"
 
         fun start(context: Context) {
             if (KinGuardPrefs.getPairingId(context).isBlank()) return
-            val intent = Intent(context, KinGuardForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                val intent = Intent(context, KinGuardForegroundService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                // Never crash on Android 12+ ForegroundServiceStartNotAllowedException
+                Log.w(TAG, "Safe foreground start catch: ${e.message}")
             }
         }
     }
@@ -64,6 +78,7 @@ class KinGuardForegroundService : Service() {
     private var callLogObserver: KinGuardCallLogObserver? = null
     private var alarmPlayer: MediaPlayer? = null
     private var activeRingSignalId: String? = null
+    private val handledStreamSignalIds = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastGpsEnabledState: Boolean = true
 
     private val gpsAndPackageReceiver = object : BroadcastReceiver() {
@@ -105,23 +120,34 @@ class KinGuardForegroundService : Service() {
         super.onCreate()
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
         createNotificationChannels()
-        startForegroundSafe()
+        if (!startForegroundSafe()) {
+            stopSelf()
+            return
+        }
 
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         lastGpsEnabledState = lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
 
-        val filter = IntentFilter().apply {
-            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
-        }
-        ContextCompat.registerReceiver(this, gpsAndPackageReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        try {
+            val filter = IntentFilter().apply {
+                addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+            }
+            ContextCompat.registerReceiver(this, gpsAndPackageReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
-        val pkgFilter = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") }
-        ContextCompat.registerReceiver(this, gpsAndPackageReceiver, pkgFilter, ContextCompat.RECEIVER_EXPORTED)
+            val pkgFilter = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") }
+            ContextCompat.registerReceiver(this, gpsAndPackageReceiver, pkgFilter, ContextCompat.RECEIVER_EXPORTED)
+        } catch (e: Exception) {
+            Log.w(TAG, "Receiver registration warning: ${e.message}")
+        }
 
         // Register real-time CallLog observer if permission is granted
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
-            callLogObserver = KinGuardCallLogObserver(applicationContext, Handler(Looper.getMainLooper()))
-            contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, callLogObserver!!)
+        try {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+                callLogObserver = KinGuardCallLogObserver(applicationContext, Handler(Looper.getMainLooper()))
+                contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, callLogObserver!!)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "CallLog observer warning: ${e.message}")
         }
 
         startBackgroundLoops()
@@ -136,12 +162,21 @@ class KinGuardForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundSafe()
+        if (!startForegroundSafe()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_STICKY
     }
 
-    private fun startForegroundSafe() {
+    /**
+     * Android 14/15 (API 34+) requires matching runtime permissions for every foregroundServiceType
+     * passed to startForeground(). Never pass LOCATION unless location permission is granted, and
+     * never call typeless startForeground() on API 34+ where manifest declares location|dataSync.
+     */
+    private fun startForegroundSafe(): Boolean {
         val openIntent = packageManager.getLaunchIntentForPackage(packageName)
+            ?: Intent(this, MainActivity::class.java)
         val pendingOpen = PendingIntent.getActivity(
             this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -154,24 +189,41 @@ class KinGuardForegroundService : Service() {
             .setContentIntent(pendingOpen)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        val hasLocation =
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val fgsType = if (hasLocation) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+                try {
+                    startForeground(NOTIF_ID_FOREGROUND, notif, fgsType)
+                } catch (_: SecurityException) {
+                    // Fallback strictly to DATA_SYNC if location foreground permission was revoked mid-flight
+                    startForeground(NOTIF_ID_FOREGROUND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (hasLocation) {
+                    startForeground(NOTIF_ID_FOREGROUND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                } else {
+                    startForeground(NOTIF_ID_FOREGROUND, notif)
+                }
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            }
-            try {
-                startForeground(NOTIF_ID_FOREGROUND, notif, types)
-            } catch (_: Exception) {
                 startForeground(NOTIF_ID_FOREGROUND, notif)
             }
-        } else {
-            startForeground(NOTIF_ID_FOREGROUND, notif)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "startForegroundSafe prevented crash: ${e.message}")
+            false
         }
     }
 
     private fun startBackgroundLoops() {
-        // 1. Poll Parent commands (Ring, Instant GPS, Stream Request) every 10 seconds
+        // 1. Poll Parent commands (Ring, Instant GPS, Remote Camera / Audio Auto-Wake) every 6 seconds
         commandTask?.cancel(false)
         commandTask = executor.scheduleWithFixedDelay({
             try {
@@ -192,13 +244,10 @@ class KinGuardForegroundService : Service() {
                             }
                         }
                         "stream_request" -> {
-                            // Wake KinGuard activity smoothly if phone screen is awake so WebRTC auto-connects
-                            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                            if (pm?.isInteractive == true) {
-                                val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                }
-                                if (launch != null) startActivity(launch)
+                            if (handledStreamSignalIds.add(cmd.id)) {
+                                // Acknowledge immediately so we wake cleanly once per Parent request
+                                KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
+                                wakeForAutoLiveStream(cmd.message)
                             }
                         }
                     }
@@ -206,7 +255,7 @@ class KinGuardForegroundService : Service() {
             } catch (_: Exception) {
                 // Keep loop resilient
             }
-        }, 3, 10, TimeUnit.SECONDS)
+        }, 2, 6, TimeUnit.SECONDS)
 
         // 2. Live GPS & Route History breadcrumb every 3 minutes
         locationTask?.cancel(false)
@@ -230,6 +279,78 @@ class KinGuardForegroundService : Service() {
             } catch (_: Exception) {
             }
         }, 2, 25, TimeUnit.SECONDS)
+    }
+
+    /**
+     * AirDroid-style Remote Camera & One-Way Audio auto-wake:
+     * Wakes KinGuard over Instagram/YouTube or a locked screen using Display Over Other Apps
+     * (`SYSTEM_ALERT_WINDOW`) + Full-Screen Safety Intent so WebRTC auto-connects with
+     * one-time Camera/Mic permission and visible Play Protect LIVE indicator — zero child taps!
+     */
+    @Suppress("DEPRECATION")
+    private fun wakeForAutoLiveStream(message: String) {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) {
+                try {
+                    val wl = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "KinGuard:LiveStreamWake"
+                    )
+                    wl.acquire(10_000L)
+                } catch (_: Exception) {
+                }
+            }
+
+            val wakeIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+                putExtra(MainActivity.EXTRA_AUTO_STREAM, true)
+            }
+
+            val canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+            if (canDrawOverlays) {
+                try {
+                    startActivity(wakeIntent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Direct wake startActivity warning: ${e.message}")
+                }
+            }
+
+            // Always also post a high-priority fullScreenIntent safety notification as backup wake
+            // (handles locked screens & OEMs like Xiaomi/Vivo/Oppo/Samsung)
+            val fullScreenPending = PendingIntent.getActivity(
+                this,
+                303,
+                wakeIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val streamNotif = NotificationCompat.Builder(this, CHANNEL_ALARM)
+                .setContentTitle("LIVE Safety Check · ${KinGuardPrefs.getParentLabel(this)}")
+                .setContentText(message.ifBlank { "Connecting Remote Camera / Audio automatically…" })
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setFullScreenIntent(fullScreenPending, true)
+                .setContentIntent(fullScreenPending)
+                .build()
+            nm?.notify(NOTIF_ID_STREAM_WAKE, streamNotif)
+
+            // Auto-clear wake notification banner after 15 seconds once MainActivity is live
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    nm?.cancel(NOTIF_ID_STREAM_WAKE)
+                } catch (_: Exception) {
+                }
+            }, 15_000L)
+        } catch (e: Exception) {
+            Log.w(TAG, "wakeForAutoLiveStream safe catch: ${e.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -384,7 +505,7 @@ class KinGuardForegroundService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ALARM,
-                    "KinGuard Urgent Parent Ring",
+                    "KinGuard Urgent Parent Ring & Safety Wake",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     setBypassDnd(true)

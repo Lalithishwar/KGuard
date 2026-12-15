@@ -31,18 +31,14 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
     fun isNativeAndroid(): Boolean = true
 
     /**
-     * Launches the device's real Chrome browser to the authorized KinGuard Google Sign-In bridge
-     * (`https://kingrd.ai.studio/?apkAuth=1`), avoiding Android WebView OAuth blocks and
-     * returning signed Google credentials straight back via `kinguard://auth#...`.
+     * Starts 100% Native In-App Google Sign-In (`GoogleSignInClient` account sheet) first.
+     * Falls back seamlessly to an In-App Chrome Custom Tab only if SHA-1 isn't registered yet.
      */
     @JavascriptInterface
     fun startNativeGoogleSignIn(authBridgeUrl: String): Boolean {
         return try {
             val targetUrl = authBridgeUrl.trim().ifBlank { "https://kingrd.ai.studio/?apkAuth=1" }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            activity.runOnUiThread { activity.startActivity(intent) }
+            activity.runOnUiThread { activity.launchNativeGoogleSignIn(targetUrl) }
             true
         } catch (_: Exception) {
             false

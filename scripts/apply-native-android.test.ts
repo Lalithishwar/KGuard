@@ -76,6 +76,8 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     const appGradle = fs.readFileSync(path.join(androidDir, 'app', 'build.gradle'), 'utf8');
     assert.ok(appGradle.includes("apply plugin: 'kotlin-android'"));
     assert.ok(appGradle.includes('play-services-location:21.3.0'));
+    assert.ok(appGradle.includes('play-services-auth:21.2.0'));
+    assert.ok(appGradle.includes('androidx.browser:browser:1.8.0'));
     assert.ok(appGradle.includes("jvmTarget = '17'"));
     assert.ok(appGradle.includes('checkReleaseBuilds false'));
 
@@ -88,6 +90,8 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     for (const perm of REQUIRED_ANDROID_PERMISSIONS) {
       assert.ok(manifest.includes(perm), `Manifest should declare ${perm}`);
     }
+    assert.ok(manifest.includes('android:showWhenLocked="true"'));
+    assert.ok(manifest.includes('android:turnScreenOn="true"'));
     assert.ok(manifest.includes('android:scheme="kinguard"'));
     assert.ok(manifest.includes('android:host="auth"'));
     assert.ok(manifest.includes('.KinGuardForegroundService'));

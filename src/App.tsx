@@ -303,11 +303,17 @@ function KinGuardApp() {
         void processPendingAuth();
       }
     };
+    const onNativeAuthCancelled = () => {
+      setAuthLoading(false);
+      inFlight = false;
+    };
     window.addEventListener('kinguard-native-auth', onNativeAuth);
+    window.addEventListener('kinguard-native-auth-cancelled', onNativeAuthCancelled);
     window.addEventListener('focus', onNativeAuth);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('kinguard-native-auth', onNativeAuth);
+      window.removeEventListener('kinguard-native-auth-cancelled', onNativeAuthCancelled);
       window.removeEventListener('focus', onNativeAuth);
       document.removeEventListener('visibilitychange', onVisibility);
     };
