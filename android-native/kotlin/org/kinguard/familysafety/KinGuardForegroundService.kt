@@ -332,12 +332,12 @@ class KinGuardForegroundService : Service() {
      */
     private fun scheduleNextPolicySync(delaySec: Long) {
         policyTask?.cancel(false)
-        policyTask = executor.schedule({
+        policyTask = executor.schedule(Runnable {
             try {
                 val stillActive = KinGuardFirestoreClient.syncPoliciesFromCloud(this)
                 if (!stillActive && KinGuardPrefs.getPairingId(this).isBlank()) {
                     stopSelf()
-                    return@schedule
+                    return@Runnable
                 }
             } catch (_: Exception) {
             } finally {
@@ -586,7 +586,7 @@ class KinGuardForegroundService : Service() {
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Ringing · I'm Here", stopPending)
                 .setContentIntent(stopPending)
                 .build()
-            nm.notify(NOTIF_ID_ALARM, alarmNotif)
+            nm?.notify(NOTIF_ID_ALARM, alarmNotif)
 
             Handler(Looper.getMainLooper()).postDelayed({ stopRemoteAlarmAndAck() }, 90_000L)
         } catch (_: Exception) {
@@ -605,7 +605,7 @@ class KinGuardForegroundService : Service() {
             val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             vibrator?.cancel()
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm.cancel(NOTIF_ID_ALARM)
+            nm?.cancel(NOTIF_ID_ALARM)
         } catch (_: Exception) {
         }
 

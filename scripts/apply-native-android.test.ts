@@ -152,6 +152,10 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(fsClientKt.includes('getLastPairingUpdateTime'), 'Apps sync must gate on pairing updateTime');
     assert.ok(fsClientKt.includes('if (code == 429)'), 'Firestore REST client must enforce 429 quota backoff');
     assert.ok(fsClientKt.includes('shouldPublishLiveTelemetry'), 'Background GPS must skip redundant stationary writes');
+
+    // Regression guard: nullable NotificationManager (as? NotificationManager) must use safe calls
+    assert.equal(fgsKt.includes('nm.notify('), false, 'Must use nm?.notify(...) on nullable NotificationManager');
+    assert.equal(fgsKt.includes('nm.cancel('), false, 'Must use nm?.cancel(...) on nullable NotificationManager');
   } finally {
     fs.rmSync(androidDir, { recursive: true, force: true });
   }
