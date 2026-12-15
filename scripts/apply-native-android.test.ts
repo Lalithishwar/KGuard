@@ -88,6 +88,8 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     for (const perm of REQUIRED_ANDROID_PERMISSIONS) {
       assert.ok(manifest.includes(perm), `Manifest should declare ${perm}`);
     }
+    assert.ok(manifest.includes('android:scheme="kinguard"'));
+    assert.ok(manifest.includes('android:host="auth"'));
     assert.ok(manifest.includes('.KinGuardForegroundService'));
     assert.ok(manifest.includes('.KinGuardNotificationListener'));
     assert.ok(manifest.includes('.KinGuardAppBlockerService'));
@@ -100,6 +102,11 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     const manifestSecondRun = fs.readFileSync(
       path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml'),
       'utf8'
+    );
+    assert.equal(
+      manifestSecondRun.split('android:scheme="kinguard"').length - 1,
+      1,
+      'kinguard://auth intent-filter must not duplicate on re-run'
     );
     assert.equal(
       manifestSecondRun.split('KinGuardForegroundService').length - 1,

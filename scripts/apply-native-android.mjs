@@ -202,7 +202,22 @@ export function patchAndroidManifest(content) {
     updated = updated.slice(0, appStartIdx) + permsXml + updated.slice(appStartIdx);
   }
 
-  // 2. Insert KinGuard native components idempotently right before </application>
+  // 3. Inject kinguard://auth deep-link intent-filter inside MainActivity for native Chrome Google Sign-In callback
+  if (!updated.includes('android:scheme="kinguard"')) {
+    const deepLinkFilter = `\n            <intent-filter>\n                <action android:name="android.intent.action.VIEW" />\n                <category android:name="android.intent.category.DEFAULT" />\n                <category android:name="android.intent.category.BROWSABLE" />\n                <data android:scheme="kinguard" android:host="auth" />\n            </intent-filter>\n`;
+    const mainActRegex = /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>)([\s\S]*?)(<\/activity>)/;
+    const selfClosingMainRegex = /<activity\b([^>]*android:name="[^"]*MainActivity"[^>]*)\/>/;
+    if (mainActRegex.test(updated)) {
+      updated = updated.replace(mainActRegex, `$1$2${deepLinkFilter}        $3`);
+    } else if (selfClosingMainRegex.test(updated)) {
+      updated = updated.replace(
+        selfClosingMainRegex,
+        `<activity$1>${deepLinkFilter}        </activity>`
+      );
+    }
+  }
+
+  // 4. Insert KinGuard native components idempotently right before </application>
   if (!updated.includes('KinGuardForegroundService')) {
     const appEndIdx = updated.lastIndexOf('</application>');
     if (appEndIdx === -1) {

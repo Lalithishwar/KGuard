@@ -31,6 +31,35 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
     fun isNativeAndroid(): Boolean = true
 
     /**
+     * Launches the device's real Chrome browser to the authorized KinGuard Google Sign-In bridge
+     * (`https://kingrd.ai.studio/?apkAuth=1`), avoiding Android WebView OAuth blocks and
+     * returning signed Google credentials straight back via `kinguard://auth#...`.
+     */
+    @JavascriptInterface
+    fun startNativeGoogleSignIn(authBridgeUrl: String): Boolean {
+        return try {
+            val targetUrl = authBridgeUrl.trim().ifBlank { "https://kingrd.ai.studio/?apkAuth=1" }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.runOnUiThread { activity.startActivity(intent) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Consumes any pending Google OAuth credential returned via `kinguard://auth#...` deep link.
+     */
+    @JavascriptInterface
+    fun consumePendingAuthJson(): String {
+        val payload = MainActivity.pendingAuthPayloadJson ?: ""
+        MainActivity.pendingAuthPayloadJson = null
+        return payload
+    }
+
+    /**
      * Persists the active Child pairing session, Firebase ID/refresh tokens, OS policies,
      * and known contact phone digits into KinGuardPrefs, then starts KinGuardForegroundService.
      */

@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { LogIn, LogOut, ShieldCheck, Unlink } from 'lucide-react';
-import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
+import {
+  auth,
+  completeNativeGoogleCredential,
+  signInWithGoogle,
+  signOutUser,
+} from './lib/firebase';
 import {
   acknowledgeSignal,
   addChildContact,
@@ -81,10 +86,12 @@ import { ChildDashboard } from './components/ChildDashboard';
 import { ChildSwitcherMenu } from './components/ChildSwitcherMenu';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { ApkAuthBridgeScreen } from './components/ApkAuthBridgeScreen';
 import { parsePairingQrPayload, type ParsedQrPairing } from './utils/qrPairing';
 import { getFriendlySyncError } from './utils/vcard';
 import {
   clearNativeAuthSession,
+  consumePendingNativeAuth,
   isNativeAndroidApk,
   syncNativeAuthSession,
 } from './lib/nativeAndroidBridge';
@@ -224,6 +231,85 @@ function KinGuardApp() {
     return () => {
       window.clearTimeout(fallbackTimer);
       unsub();
+    };
+  }, []);
+
+  const roleRef = useRef<DeviceRole | null>(role);
+  roleRef.current = role;
+  const parentLabelRef = useRef<string>(parentLabel);
+  parentLabelRef.current = parentLabel;
+
+  // Receive Google Sign-In credentials returned from Chrome via kinguard://auth deep link inside KinGuard.apk
+  useEffect(() => {
+    if (!isNativeAndroidApk()) return;
+    let inFlight = false;
+    const processPendingAuth = async () => {
+      if (inFlight) return;
+      const pending = consumePendingNativeAuth();
+      if (!pending) return;
+      inFlight = true;
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        await completeNativeGoogleCredential(pending.idToken, pending.accessToken);
+        setRevokedNotice(null);
+        const currentRole = roleRef.current;
+        if (currentRole === 'parent') {
+          const existing = await loadActivePairingsForRole('cloud', 'parent').catch(() => []);
+          const pairedList = existing.filter((s) => s.status === 'paired');
+          if (pairedList[0]) {
+            setActivePairingId(pairedList[0].id);
+            setCredentials(null);
+            setIsAddingChild(false);
+            writePermanentSession({ role: 'parent', pairingId: pairedList[0].id, mode: 'cloud' });
+          } else {
+            const created = await createPairingSession('cloud', parentLabelRef.current);
+            setCredentials({
+              code: created.code,
+              password: created.password,
+              pairingId: created.pairingId,
+              codeHint: created.session.codeHint,
+            });
+            setActivePairingId(created.pairingId);
+          }
+        } else if (currentRole === 'child') {
+          const existing = await loadActivePairingsForRole('cloud', 'child').catch(() => []);
+          const pairedChild = existing.find((s) => s.status === 'paired');
+          if (pairedChild) {
+            setActivePairingId(pairedChild.id);
+            writePermanentSession({ role: 'child', pairingId: pairedChild.id, mode: 'cloud' });
+          } else {
+            setActivePairingId(null);
+          }
+        }
+      } catch (err) {
+        setAuthError(
+          err instanceof Error
+            ? `Native Android Sign-In failed: ${err.message}`
+            : 'Unable to complete native Android Google Sign-In. Please try again.'
+        );
+      } finally {
+        setAuthLoading(false);
+        inFlight = false;
+      }
+    };
+
+    void processPendingAuth();
+    const onNativeAuth = () => {
+      void processPendingAuth();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void processPendingAuth();
+      }
+    };
+    window.addEventListener('kinguard-native-auth', onNativeAuth);
+    window.addEventListener('focus', onNativeAuth);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('kinguard-native-auth', onNativeAuth);
+      window.removeEventListener('focus', onNativeAuth);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 
@@ -1242,9 +1328,13 @@ function KinGuardApp() {
 }
 
 export default function App() {
+  const isApkAuthBridge =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('apkAuth') === '1';
+
   return (
     <ErrorBoundary>
-      <KinGuardApp />
+      {isApkAuthBridge ? <ApkAuthBridgeScreen /> : <KinGuardApp />}
     </ErrorBoundary>
   );
 }

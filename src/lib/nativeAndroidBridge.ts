@@ -59,6 +59,8 @@ export interface NativeAuthSessionPayload {
 
 export interface KinGuardNativeBridge {
   isNativeAndroid?: () => boolean;
+  startNativeGoogleSignIn?: (authBridgeUrl: string) => boolean;
+  consumePendingAuthJson?: () => string;
   syncAuthSession?: (payloadJson: string) => boolean;
   clearAuthSession?: () => boolean;
   enforceOsLock?: (lockedUntilMs: number, hiddenPackagesJson: string) => boolean | Promise<boolean>;
@@ -92,6 +94,36 @@ export function isNativeAndroidApk(): boolean {
     return true;
   }
   return false;
+}
+
+export const APK_AUTH_BRIDGE_URL = 'https://kingrd.ai.studio/?apkAuth=1';
+
+export function startNativeGoogleSignIn(authBridgeUrl = APK_AUTH_BRIDGE_URL): boolean {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.startNativeGoogleSignIn) {
+    return false;
+  }
+  try {
+    return Boolean(window.KinGuardNative.startNativeGoogleSignIn(authBridgeUrl));
+  } catch {
+    return false;
+  }
+}
+
+export function consumePendingNativeAuth(): { idToken: string; accessToken: string } | null {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.consumePendingAuthJson) {
+    return null;
+  }
+  try {
+    const raw = window.KinGuardNative.consumePendingAuthJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { idToken?: string; accessToken?: string };
+    const idToken = typeof parsed?.idToken === 'string' ? parsed.idToken : '';
+    const accessToken = typeof parsed?.accessToken === 'string' ? parsed.accessToken : '';
+    if (!idToken && !accessToken) return null;
+    return { idToken, accessToken };
+  } catch {
+    return null;
+  }
 }
 
 export function syncNativeAuthSession(payload: NativeAuthSessionPayload): boolean {

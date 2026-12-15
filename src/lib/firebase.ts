@@ -5,10 +5,16 @@ import {
   getRedirectResult,
   GoogleAuthProvider,
   setPersistence,
+  signInWithCredential,
   signInWithPopup,
   signInWithRedirect,
   signOut,
 } from 'firebase/auth';
+import {
+  APK_AUTH_BRIDGE_URL,
+  isNativeAndroidApk,
+  startNativeGoogleSignIn,
+} from './nativeAndroidBridge';
 import {
   doc,
   getDocFromServer,
@@ -117,6 +123,16 @@ void getRedirectResult(auth).catch(() => {
 });
 
 export async function signInWithGoogle() {
+  // Inside compiled KinGuard.apk (Android WebView), Firebase popup/redirect fails because
+  // localhost is unauthorized & Google blocks WebView OAuth. Launch real Chrome to our
+  // authorized KinGuard bridge URL, which returns signed Google tokens via kinguard://auth.
+  if (isNativeAndroidApk()) {
+    const launched = startNativeGoogleSignIn(APK_AUTH_BRIDGE_URL);
+    if (launched) {
+      return null;
+    }
+  }
+
   try {
     return await signInWithPopup(auth, googleProvider);
   } catch (error) {
@@ -130,6 +146,11 @@ export async function signInWithGoogle() {
     }
     throw error;
   }
+}
+
+export async function completeNativeGoogleCredential(idToken: string, accessToken: string) {
+  const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+  return signInWithCredential(auth, credential);
 }
 
 export async function signOutUser() {
