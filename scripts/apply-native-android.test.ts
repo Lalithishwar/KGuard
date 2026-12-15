@@ -122,6 +122,36 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
       1,
       'Permissions must not duplicate on re-run'
     );
+
+    // Verify 100% silent Camera & Audio wake channel + locked-phone PARTIAL_WAKE_LOCK + fast Blaze polling
+    assert.ok(
+      manifest.includes('android:foregroundServiceType="location|dataSync|camera|microphone"'),
+      'Foreground service manifest must declare location|dataSync|camera|microphone'
+    );
+    const fgsKt = fs.readFileSync(path.join(pkgDir, 'KinGuardForegroundService.kt'), 'utf8');
+    assert.ok(fgsKt.includes('CHANNEL_SILENT_WAKE'), 'Must declare dedicated silent wake channel');
+    assert.ok(fgsKt.includes('setSound(null, null)'), 'Silent wake channel must explicitly disable sound');
+    assert.ok(fgsKt.includes('enableVibration(false)'), 'Silent wake channel must explicitly disable vibration');
+    assert.ok(fgsKt.includes('.setSilent(true)'), 'Stream wake notification must setSilent(true)');
+    assert.ok(
+      fgsKt.includes('NotificationCompat.Builder(this, CHANNEL_SILENT_WAKE)'),
+      'wakeForAutoLiveStream must use CHANNEL_SILENT_WAKE instead of CHANNEL_ALARM'
+    );
+    assert.ok(fgsKt.includes('PARTIAL_WAKE_LOCK'), 'FGS must hold PARTIAL_WAKE_LOCK so locked phones never freeze');
+    assert.ok(fgsKt.includes('CancellationTokenSource'), 'Locked-screen GPS fetch must guard with CancellationTokenSource timeout');
+    assert.ok(fgsKt.includes('isDeviceInteractive()'), 'Polling must adapt to screen ON vs OFF state');
+
+    const bridgeKt = fs.readFileSync(path.join(pkgDir, 'KinGuardNativeBridge.kt'), 'utf8');
+    assert.ok(
+      bridgeKt.includes('consumePendingAutoStreamWake'),
+      'Native bridge must expose consumePendingAutoStreamWake for cold-start lock-screen wake'
+    );
+
+    const fsClientKt = fs.readFileSync(path.join(pkgDir, 'KinGuardFirestoreClient.kt'), 'utf8');
+    assert.ok(fsClientKt.includes(':runQuery'), 'Command polling must use :runQuery for active-only signals');
+    assert.ok(fsClientKt.includes('getLastPairingUpdateTime'), 'Apps sync must gate on pairing updateTime');
+    assert.ok(fsClientKt.includes('if (code == 429)'), 'Firestore REST client must enforce 429 quota backoff');
+    assert.ok(fsClientKt.includes('shouldPublishLiveTelemetry'), 'Background GPS must skip redundant stationary writes');
   } finally {
     fs.rmSync(androidDir, { recursive: true, force: true });
   }

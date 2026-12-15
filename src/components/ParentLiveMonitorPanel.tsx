@@ -1,12 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
   Download,
+  Loader2,
   Mic,
   Monitor,
+  Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Square,
   Volume2,
@@ -14,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { CameraFacing, LiveStreamSession, StreamMode, SyncMode } from '../types';
 import {
+  TRANSPARENT_VIDEO_POSTER,
   createPeerConnection,
   isWebRtcSupported,
   parseIceCandidate,
@@ -47,12 +51,18 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [streamVersion, setStreamVersion] = useState(0);
+  const [hasVideoFrame, setHasVideoFrame] = useState(false);
+  const [needsUserPlayGesture, setNeedsUserPlayGesture] = useState(false);
+  const [iceState, setIceState] = useState<string>('new');
   const [busyMode, setBusyMode] = useState<StreamMode | null>(null);
+  const [switchingCamera, setSwitchingCamera] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const remoteMediaRef = useRef<MediaStream | null>(null);
   const processedOfferRef = useRef<string>('');
   const addedChildIceRef = useRef<Set<string>>(new Set());
   const localIceRef = useRef<string[]>([]);
@@ -64,45 +74,102 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
       activeStream.status === 'connecting' ||
       activeStream.status === 'live');
 
-  // Attach MediaStream to <video> / <audio> and live FFT audio level visualizer
+  // Keep cameraFacing button synced with active session lens
+  useEffect(() => {
+    if (activeStream?.cameraFacing && isStreamActive) {
+      setCameraFacing(activeStream.cameraFacing);
+    }
+  }, [activeStream?.cameraFacing, isStreamActive]);
+
+  const attemptMediaPlayback = useCallback(async () => {
+    const videoEl = videoRef.current;
+    const audioEl = audioRef.current;
+
+    if (videoEl && videoEl.srcObject) {
+      videoEl.muted = isMuted;
+      try {
+        await videoEl.play();
+        setNeedsUserPlayGesture(false);
+      } catch {
+        // Android WebView / Chrome blocks unmuted autoplay: retry muted immediately so live video starts cleanly!
+        try {
+          videoEl.muted = true;
+          await videoEl.play();
+          setIsMuted(true);
+          setNeedsUserPlayGesture(false);
+        } catch {
+          setNeedsUserPlayGesture(true);
+        }
+      }
+    }
+
+    if (audioEl && audioEl.srcObject) {
+      audioEl.muted = isMuted;
+      try {
+        await audioEl.play();
+        setNeedsUserPlayGesture(false);
+      } catch {
+        setNeedsUserPlayGesture(true);
+      }
+    }
+  }, [isMuted]);
+
+  // Attach MediaStream to <video> / <audio>, explicitly invoke .play(), and run live FFT audio meter
   useEffect(() => {
     if (videoRef.current) {
-      videoRef.current.srcObject = remoteStream;
+      if (videoRef.current.srcObject !== remoteStream) {
+        videoRef.current.srcObject = remoteStream;
+      }
+      videoRef.current.muted = isMuted;
     }
     if (audioRef.current) {
-      audioRef.current.srcObject = remoteStream;
+      if (audioRef.current.srcObject !== remoteStream) {
+        audioRef.current.srcObject = remoteStream;
+      }
+      audioRef.current.muted = isMuted;
     }
+
     if (!remoteStream) {
       setAudioLevel(0);
+      setHasVideoFrame(false);
+      setNeedsUserPlayGesture(false);
       return;
     }
+
+    void attemptMediaPlayback();
     const stopMeter = startAudioLevelMonitor(remoteStream, setAudioLevel);
     return () => {
       stopMeter();
     };
-  }, [remoteStream]);
+  }, [remoteStream, streamVersion, isMuted, attemptMediaPlayback]);
 
   // Clean up RTCPeerConnection when stream ends or component unmounts
-  const teardownPeer = () => {
+  const teardownPeer = useCallback(() => {
     if (pcRef.current) {
       try {
         pcRef.current.ontrack = null;
         pcRef.current.onicecandidate = null;
+        pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.onconnectionstatechange = null;
         pcRef.current.close();
       } catch {
         // Ignore
       }
       pcRef.current = null;
     }
+    remoteMediaRef.current = null;
     processedOfferRef.current = '';
     addedChildIceRef.current.clear();
     localIceRef.current = [];
     setRemoteStream(null);
-  };
+    setHasVideoFrame(false);
+    setNeedsUserPlayGesture(false);
+    setIceState('new');
+  }, []);
 
   useEffect(() => {
     return () => teardownPeer();
-  }, []);
+  }, [teardownPeer]);
 
   // WebRTC Parent Receiver: reacts to child's Offer SDP & Child ICE candidates
   useEffect(() => {
@@ -115,20 +182,46 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
 
     const handleSignaling = async () => {
       if (activeStream.offerSdp && activeStream.offerSdp !== processedOfferRef.current) {
-        processedOfferRef.current = activeStream.offerSdp;
         teardownPeer();
         processedOfferRef.current = activeStream.offerSdp;
 
         const pc = createPeerConnection();
         pcRef.current = pc;
+        const combinedStream = new MediaStream();
+        remoteMediaRef.current = combinedStream;
 
         pc.ontrack = (event) => {
-          const [firstStream] = event.streams;
-          if (firstStream) {
-            setRemoteStream(firstStream);
-          } else {
-            const fallback = new MediaStream([event.track]);
-            setRemoteStream(fallback);
+          const targetStream = remoteMediaRef.current ?? new MediaStream();
+          remoteMediaRef.current = targetStream;
+
+          if (event.streams && event.streams[0]) {
+            for (const t of event.streams[0].getTracks()) {
+              if (!targetStream.getTracks().some((existing) => existing.id === t.id)) {
+                targetStream.addTrack(t);
+              }
+            }
+          } else if (event.track) {
+            if (!targetStream.getTracks().some((existing) => existing.id === event.track.id)) {
+              targetStream.addTrack(event.track);
+            }
+          }
+
+          setRemoteStream(targetStream);
+          setStreamVersion((v) => v + 1);
+          setSwitchingCamera(false);
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          setIceState(pc.iceConnectionState);
+          if (pc.iceConnectionState === 'failed') {
+            setStreamError(
+              'Network relay interrupted on 4G/5G — tap Reconnect Stream below to re-establish.'
+            );
+          } else if (
+            pc.iceConnectionState === 'connected' ||
+            pc.iceConnectionState === 'completed'
+          ) {
+            setStreamError(null);
           }
         };
 
@@ -175,24 +268,26 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
       }
     };
 
-    handleSignaling();
-  }, [activeStream, pairingId, syncMode]);
+    void handleSignaling();
+  }, [activeStream, pairingId, syncMode, teardownPeer]);
 
-  const handleRequestStream = async (mode: StreamMode) => {
+  const handleRequestStream = async (mode: StreamMode, overrideFacing?: CameraFacing) => {
+    const facingToUse = overrideFacing ?? cameraFacing;
     setBusyMode(mode);
     setStreamError(null);
+    teardownPeer();
     try {
-      await requestLiveStream(syncMode, pairingId, mode, cameraFacing);
+      await requestLiveStream(syncMode, pairingId, mode, facingToUse);
       const label =
         mode === 'screen'
           ? 'Live Screen Mirror'
           : mode === 'camera'
-          ? `Remote Camera (${cameraFacing === 'environment' ? 'Rear' : 'Front'})`
+          ? `Remote Camera (${facingToUse === 'environment' ? 'Rear' : 'Front'})`
           : 'One-Way Surround Audio';
       onStatusToast(
         mode === 'screen'
           ? `${label} requested. Waiting for ${childLabel} to tap Start Screen Mirror.`
-          : `${label} requested — waking ${childLabel} and connecting automatically via one-time permission…`
+          : `${label} requested — waking ${childLabel} silently and connecting via TURN/WebRTC…`
       );
     } catch (err) {
       setStreamError(err instanceof Error ? err.message : 'Could not start stream request.');
@@ -215,10 +310,21 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
     const nextFacing: CameraFacing = cameraFacing === 'environment' ? 'user' : 'environment';
     setCameraFacing(nextFacing);
     if (isStreamActive && activeStream?.mode === 'camera') {
-      await updateLiveStreamSignaling(syncMode, pairingId, { cameraFacing: nextFacing }).catch(
-        () => {}
+      setSwitchingCamera(true);
+      try {
+        await updateLiveStreamSignaling(syncMode, pairingId, { cameraFacing: nextFacing });
+        onStatusToast(
+          `Switching ${childLabel} to ${nextFacing === 'environment' ? 'Rear' : 'Front'} camera…`
+        );
+      } catch {
+        setStreamError('Unable to send camera switch command.');
+      } finally {
+        window.setTimeout(() => setSwitchingCamera(false), 2000);
+      }
+    } else {
+      onStatusToast(
+        `Camera set to ${nextFacing === 'environment' ? 'Rear (Environment)' : 'Front (Selfie)'}.`
       );
-      onStatusToast(`Switched camera preference to ${nextFacing === 'environment' ? 'Rear' : 'Front'}.`);
     }
   };
 
@@ -238,15 +344,19 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
     onStatusToast('Live snapshot saved to device.');
   };
 
-  const streamStatusLabel = !activeStream || activeStream.status === 'idle' || activeStream.status === 'ended'
-    ? 'Ready'
-    : activeStream.status === 'requested'
-    ? activeStream.mode === 'screen'
-      ? 'Waiting for Screen Tap'
-      : 'Auto-Connecting Child…'
-    : activeStream.status === 'connecting'
-    ? 'Connecting WebRTC P2P...'
-    : 'LIVE STREAMING';
+  const streamStatusLabel =
+    !activeStream || activeStream.status === 'idle' || activeStream.status === 'ended'
+      ? 'Ready'
+      : hasVideoFrame || (remoteStream && activeStream.mode === 'audio')
+      ? 'LIVE STREAMING'
+      : activeStream.status === 'requested'
+      ? activeStream.mode === 'screen'
+        ? 'Waiting for Screen Tap'
+        : 'Waking Child Device…'
+      : 'Connecting P2P Relay…';
+
+  const hasVideoTrack = Boolean(remoteStream && remoteStream.getVideoTracks().length > 0);
+  const showVideoStage = Boolean(remoteStream && activeStream?.mode !== 'audio' && hasVideoTrack);
 
   return (
     <div className="space-y-4">
@@ -255,19 +365,26 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <Radio className={`w-5 h-5 ${activeStream?.status === 'live' ? 'text-[#DC2626] animate-pulse' : 'text-[#0D6E6E]'}`} />
+              <Radio
+                className={`w-5 h-5 ${
+                  activeStream?.status === 'live'
+                    ? 'text-[#DC2626] animate-pulse'
+                    : 'text-[#0D6E6E]'
+                }`}
+              />
               <h2 className="text-base sm:text-lg font-bold text-[#111827]">
                 Live Screen Mirror, Remote Camera &amp; Surround Audio
               </h2>
             </div>
             <p className="text-xs sm:text-sm text-[#4B5563] mt-1">
-              Encrypted WebRTC peer-to-peer stream across Wi-Fi or 4G/5G networks. Always shows a visible
-              <strong className="text-[#111827]"> LIVE</strong> indicator on {childLabel} for Play Protect safety.
+              Encrypted WebRTC + 5G TURN relay stream across Wi-Fi or mobile data. Always shows a
+              visible <strong className="text-[#111827]">LIVE</strong> indicator on {childLabel} for
+              Play Protect safety.
             </p>
           </div>
           <span
             className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border ${
-              activeStream?.status === 'live'
+              hasVideoFrame || (remoteStream && activeStream?.mode === 'audio')
                 ? 'bg-[#FEF2F2] text-[#DC2626] border-[#FECACA]'
                 : isStreamActive
                 ? 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
@@ -276,7 +393,7 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                activeStream?.status === 'live'
+                hasVideoFrame || (remoteStream && activeStream?.mode === 'audio')
                   ? 'bg-[#DC2626] animate-ping'
                   : isStreamActive
                   ? 'bg-[#D97706]'
@@ -292,8 +409,8 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           <button
             type="button"
             disabled={busyMode !== null}
-            onClick={() => handleRequestStream('screen')}
-            className={`text-left p-4 rounded-xl border transition-all ${
+            onClick={() => void handleRequestStream('screen')}
+            className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
               isStreamActive && activeStream?.mode === 'screen'
                 ? 'border-[#0D6E6E] bg-[#F2FAFA] ring-1 ring-[#0D6E6E]'
                 : 'border-[#E5E9F0] bg-[#F9FAFB] hover:border-[#0D6E6E]/50 hover:bg-white'
@@ -307,15 +424,16 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
             </div>
             <p className="text-sm font-bold text-[#111827] mt-3">Live Screen Mirror</p>
             <p className="text-xs text-[#6B7280] mt-1">
-              View child&apos;s screen live in real time to assist with homework or verify safe browsing.
+              View child&apos;s screen live in real time to assist with homework or verify safe
+              browsing.
             </p>
           </button>
 
           <button
             type="button"
             disabled={busyMode !== null}
-            onClick={() => handleRequestStream('camera')}
-            className={`text-left p-4 rounded-xl border transition-all ${
+            onClick={() => void handleRequestStream('camera')}
+            className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
               isStreamActive && activeStream?.mode === 'camera'
                 ? 'border-[#0D6E6E] bg-[#F2FAFA] ring-1 ring-[#0D6E6E]'
                 : 'border-[#E5E9F0] bg-[#F9FAFB] hover:border-[#0D6E6E]/50 hover:bg-white'
@@ -331,15 +449,16 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
             </div>
             <p className="text-sm font-bold text-[#111827] mt-3">Remote Camera Check</p>
             <p className="text-xs text-[#6B7280] mt-1">
-              Check surrounding environment via rear or front lens with audio during safety check-ins.
+              Check surrounding environment via rear or front lens with audio during safety
+              check-ins.
             </p>
           </button>
 
           <button
             type="button"
             disabled={busyMode !== null}
-            onClick={() => handleRequestStream('audio')}
-            className={`text-left p-4 rounded-xl border transition-all ${
+            onClick={() => void handleRequestStream('audio')}
+            className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
               isStreamActive && activeStream?.mode === 'audio'
                 ? 'border-[#0D6E6E] bg-[#F2FAFA] ring-1 ring-[#0D6E6E]'
                 : 'border-[#E5E9F0] bg-[#F9FAFB] hover:border-[#0D6E6E]/50 hover:bg-white'
@@ -363,27 +482,50 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={handleSwitchCamera}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB]"
+              disabled={switchingCamera}
+              onClick={() => void handleSwitchCamera()}
+              data-testid="switch-camera-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] disabled:opacity-60 cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Camera: {cameraFacing === 'environment' ? 'Rear (Environment)' : 'Front (Selfie)'}
+              <RefreshCw className={`w-3.5 h-3.5 ${switchingCamera ? 'animate-spin' : ''}`} />
+              {switchingCamera
+                ? 'Switching Lens…'
+                : `Switch Camera · ${cameraFacing === 'environment' ? 'Rear' : 'Front'}`}
             </button>
 
             <button
               type="button"
-              onClick={() => setIsMuted((m) => !m)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB]"
+              onClick={() => {
+                setIsMuted((m) => !m);
+                void attemptMediaPlayback();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] cursor-pointer"
             >
-              {isMuted ? <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" /> : <Volume2 className="w-3.5 h-3.5 text-[#0D6E6E]" />}
-              {isMuted ? 'Audio Muted' : 'Audio On'}
+              {isMuted ? (
+                <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5 text-[#0D6E6E]" />
+              )}
+              {isMuted ? 'Tap to Unmute' : 'Audio On'}
             </button>
 
-            {remoteStream && activeStream?.mode !== 'audio' && (
+            {isStreamActive && activeStream && (
+              <button
+                type="button"
+                disabled={busyMode !== null}
+                onClick={() => void handleRequestStream(activeStream.mode, cameraFacing)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reconnect
+              </button>
+            )}
+
+            {hasVideoFrame && activeStream?.mode !== 'audio' && (
               <button
                 type="button"
                 onClick={handleSnapshot}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB]"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 Save Snapshot
@@ -394,8 +536,8 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           {isStreamActive && (
             <button
               type="button"
-              onClick={handleStopStream}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold hover:bg-[#B91C1C]"
+              onClick={() => void handleStopStream()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold hover:bg-[#B91C1C] cursor-pointer"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               Stop Live Stream
@@ -415,35 +557,104 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
         <div className="px-4 py-2.5 bg-[#1E293B] flex items-center justify-between text-xs text-[#CBD5E1]">
           <span className="font-semibold">
             {activeStream && isStreamActive
-              ? `${activeStream.mode === 'screen' ? 'Screen Mirror' : activeStream.mode === 'camera' ? 'Remote Camera' : 'One-Way Audio'} · ${childLabel}`
+              ? `${
+                  activeStream.mode === 'screen'
+                    ? 'Screen Mirror'
+                    : activeStream.mode === 'camera'
+                    ? `Remote Camera (${cameraFacing === 'environment' ? 'Rear' : 'Front'})`
+                    : 'One-Way Audio'
+                } · ${childLabel}`
               : 'Live Safety Viewer'}
           </span>
-          {activeStream?.updatedAtMs ? (
-            <span className="text-[#94A3B8]">
-              Updated {formatRelativeTime(activeStream.updatedAtMs)}
-            </span>
-          ) : null}
+          <div className="flex items-center gap-2 text-[#94A3B8]">
+            {isStreamActive && iceState !== 'new' && (
+              <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#0F172A] text-[#5EEAD4]">
+                {iceState}
+              </span>
+            )}
+            {activeStream?.updatedAtMs ? (
+              <span>Updated {formatRelativeTime(activeStream.updatedAtMs)}</span>
+            ) : null}
+          </div>
         </div>
 
-        <div className="relative min-h-[260px] sm:min-h-[320px] flex flex-col items-center justify-center p-4">
-          {remoteStream && activeStream?.mode !== 'audio' ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted={isMuted}
-              className="w-full max-h-[420px] rounded-xl bg-black object-contain"
-            />
+        <div className="relative min-h-[260px] sm:min-h-[340px] flex flex-col items-center justify-center p-4">
+          {showVideoStage ? (
+            <div className="relative w-full flex items-center justify-center">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted={isMuted}
+                poster={TRANSPARENT_VIDEO_POSTER}
+                onLoadedData={() => setHasVideoFrame(true)}
+                onPlaying={() => {
+                  setHasVideoFrame(true);
+                  setNeedsUserPlayGesture(false);
+                }}
+                onResize={() => {
+                  if ((videoRef.current?.videoWidth ?? 0) > 0) {
+                    setHasVideoFrame(true);
+                  }
+                }}
+                className={`w-full max-h-[440px] rounded-xl bg-black object-contain transition-opacity duration-200 ${
+                  hasVideoFrame ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+
+              {/* Clean dark connecting overlay while WebRTC decodes first keyframe (NEVER Android's grey play icon!) */}
+              {!hasVideoFrame && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-center px-4">
+                  <Loader2 className="w-8 h-8 text-[#5EEAD4] animate-spin" />
+                  <p className="text-sm font-semibold text-white">
+                    Decoding live video stream from {childLabel}…
+                  </p>
+                  <p className="text-xs text-[#94A3B8]">
+                    Negotiating encrypted 4G/5G TURN media channel
+                  </p>
+                </div>
+              )}
+
+              {/* Explicit Tap-to-Start button ONLY if browser/WebView strictly blocks playback */}
+              {needsUserPlayGesture && (
+                <button
+                  type="button"
+                  onClick={() => void attemptMediaPlayback()}
+                  className="absolute inset-0 m-auto h-12 w-fit px-5 rounded-xl bg-[#0D6E6E] text-white text-sm font-bold shadow-lg flex items-center gap-2 hover:bg-[#0B5A5A] cursor-pointer"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  Tap to Play Live Video
+                </button>
+              )}
+            </div>
           ) : remoteStream && activeStream?.mode === 'audio' ? (
             <div className="w-full max-w-md text-center space-y-4 py-6">
-              <audio ref={audioRef} autoPlay muted={isMuted} />
+              <audio
+                ref={audioRef}
+                autoPlay
+                playsInline
+                muted={isMuted}
+                onPlaying={() => setNeedsUserPlayGesture(false)}
+              />
               <div className="w-16 h-16 rounded-2xl bg-[#0D6E6E]/20 border border-[#14B8A6]/40 text-[#5EEAD4] flex items-center justify-center mx-auto">
                 <Mic className="w-8 h-8" />
               </div>
               <div>
-                <p className="text-white font-semibold text-sm">One-Way Surround Audio Connected</p>
+                <p className="text-white font-semibold text-sm">
+                  One-Way Surround Audio Connected
+                </p>
                 <p className="text-xs text-[#94A3B8] mt-1">Live Web Audio FFT level monitor</p>
               </div>
+              {needsUserPlayGesture && (
+                <button
+                  type="button"
+                  onClick={() => void attemptMediaPlayback()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-bold hover:bg-[#0B5A5A] cursor-pointer"
+                >
+                  <Volume2 className="w-4 h-4" />
+                  Tap to Enable Speaker Audio
+                </button>
+              )}
               <div className="flex items-end justify-center gap-1.5 h-16 px-4">
                 {Array.from({ length: 16 }).map((_, idx) => {
                   const weight = Math.sin(((idx + 1) / 16) * Math.PI);
@@ -466,16 +677,21 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
               <p className="text-white font-semibold text-sm">
                 {activeStream?.mode === 'screen'
                   ? `Waiting for ${childLabel} to confirm Android Screen Mirror`
-                  : `Auto-connecting ${activeStream?.mode === 'camera' ? 'Remote Camera' : 'One-Way Surround Audio'} on ${childLabel}…`}
+                  : `Auto-connecting ${
+                      activeStream?.mode === 'camera'
+                        ? `Remote Camera (${cameraFacing === 'environment' ? 'Rear' : 'Front'})`
+                        : 'One-Way Surround Audio'
+                    } on ${childLabel}…`}
               </p>
               <p className="text-xs text-[#94A3B8] leading-relaxed">
                 {activeStream?.mode === 'screen'
                   ? 'Android requires a 1-tap system confirmation to mirror the screen. Once tapped, encrypted WebRTC video starts immediately.'
-                  : 'Using one-time Camera & Microphone permission (no child approval tap needed). KinGuard Android APK wakes in 2–6 seconds even when minimized or locked, with a visible LIVE safety banner.'}
+                  : 'Waking child device silently (zero ding/vibration) in 2–6 seconds even when minimized or locked, then opening encrypted 4G/5G TURN media channel.'}
               </p>
               {syncMode === 'local' && (
                 <p className="text-[11px] text-[#5EEAD4] bg-[#0D6E6E]/20 border border-[#14B8A6]/30 rounded-lg px-3 py-2">
-                  Tip: Switch to <strong>Child View</strong> in the header to test auto-connecting and stopping the live stream!
+                  Tip: Switch to <strong>Child View</strong> in the header to test auto-connecting
+                  and stopping the live stream!
                 </p>
               )}
             </div>
@@ -487,7 +703,8 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
               <p className="text-white font-semibold text-sm">No Active Live Stream</p>
               <p className="text-xs text-[#94A3B8]">
                 Select <strong>Live Screen Mirror</strong>, <strong>Remote Camera Check</strong>, or{' '}
-                <strong>One-Way Surround Audio</strong> above to send a transparent request to {childLabel}.
+                <strong>One-Way Surround Audio</strong> above to send a transparent request to{' '}
+                {childLabel}.
               </p>
             </div>
           )}
@@ -502,8 +719,8 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           <span className="inline-flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5 text-[#38BDF8]" />
             {isNative
-              ? 'Native Android MediaProjection active'
-              : 'WebRTC active now · Android APK enables whole-phone screen mirror'}
+              ? 'Native Android 24/7 Service + TURN Relay active'
+              : 'WebRTC + TURN Relay active · Android APK enables 24/7 locked-phone wake'}
           </span>
         </div>
       </div>

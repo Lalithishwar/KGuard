@@ -56,6 +56,17 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
     }
 
     /**
+     * Returns true once if MainActivity was woken by a Remote Camera / One-Way Audio request
+     * (prevents cold-start race conditions on locked screens).
+     */
+    @JavascriptInterface
+    fun consumePendingAutoStreamWake(): Boolean {
+        val hadPending = MainActivity.pendingAutoStreamWake
+        MainActivity.pendingAutoStreamWake = false
+        return hadPending
+    }
+
+    /**
      * Persists the active Child pairing session, Firebase ID/refresh tokens, OS policies,
      * and known contact phone digits into KinGuardPrefs, then starts KinGuardForegroundService.
      */

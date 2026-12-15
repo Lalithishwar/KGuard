@@ -47,7 +47,10 @@ import type {
   SyncMode,
   TrackedApp,
 } from '../types';
-import type { UploadableFolderFileInput } from '../utils/fileMedia';
+import {
+  reassembleChunksToDataUrl,
+  type UploadableFolderFileInput,
+} from '../utils/fileMedia';
 import {
   BLUEPRINT_LIMITS,
   derivePairingId,
@@ -1210,6 +1213,13 @@ export async function updateParentAppControl(
       ...payload,
       updatedAt: serverTimestamp(),
     });
+    // Touch pairing updatedAt (allowed by firestore.rules Action 3) so the child APK's
+    // 1-doc policy check detects the app block change immediately without polling apps!
+    void updateDoc(doc(db, 'pairings', pairingId), {
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Best-effort wake bump
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1569,19 +1579,28 @@ export async function uploadFolderFiles(
       throw new Error('Enable Folder Access permission first to upload folder files.');
     }
     if (!record.folderFiles) record.folderFiles = {};
-    let previewsKept = 0;
+    if (!record.folderFileChunks) record.folderFileChunks = {};
+    let mediaKept = 0;
     const docs: SharedFolderFile[] = capped.map((f, idx) => {
-      const keepPreview = f.hasPreview && f.previewDataUrl.length > 0 && previewsKept < 12;
-      if (keepPreview) previewsKept++;
+      const fileId = `fl_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      const chunks = Array.isArray(f.contentChunks) ? f.contentChunks : [];
+      const keepInline = f.hasPreview && f.previewDataUrl.length > 0 && mediaKept < 24;
+      const keepChunks = chunks.length > 0 && mediaKept < 24;
+      if (keepInline || keepChunks) mediaKept++;
+      if (keepChunks) {
+        record.folderFileChunks![`${folderId}:${fileId}`] = chunks;
+      }
       return {
-        id: `fl_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        id: fileId,
+        folderId,
         name: f.name.slice(0, 140),
         relativePath: f.relativePath.slice(0, 240),
         mimeType: f.mimeType.slice(0, 80),
         fileKind: f.fileKind,
         sizeBytes: f.sizeBytes,
-        previewDataUrl: keepPreview ? f.previewDataUrl : '',
-        hasPreview: keepPreview,
+        previewDataUrl: keepInline ? f.previewDataUrl : '',
+        hasPreview: keepInline || keepChunks,
+        chunkCount: keepChunks ? chunks.length : 0,
         createdAtMs: now - idx,
       };
     });
@@ -1591,13 +1610,15 @@ export async function uploadFolderFiles(
     return total;
   }
 
-  // Separate preview-bearing docs (commit in small batches of 8 so payload stays <= ~2 MB)
-  // from lightweight metadata-only docs (commit in batches of 100)
+  // Separate chunked media/PDF files, inline preview files, and metadata-only files
+  const withChunks: Array<{ item: UploadableFolderFileInput; idx: number }> = [];
   const withPreview: Array<{ item: UploadableFolderFileInput; idx: number }> = [];
   const metaOnly: Array<{ item: UploadableFolderFileInput; idx: number }> = [];
 
   capped.forEach((item, idx) => {
-    if (item.hasPreview && item.previewDataUrl.length > 0) {
+    if (Array.isArray(item.contentChunks) && item.contentChunks.length > 0) {
+      withChunks.push({ item, idx });
+    } else if (item.hasPreview && item.previewDataUrl.length > 0) {
       withPreview.push({ item, idx });
     } else {
       metaOnly.push({ item, idx });
@@ -1605,14 +1626,61 @@ export async function uploadFolderFiles(
   });
 
   let uploaded = 0;
-  const writeChunks = async (
+
+  // 1. Upload playable videos, audio & multi-MB PDFs (file doc + ordered chunks subcollection)
+  for (const { item, idx } of withChunks) {
+    const fileId = `fl_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const chunks = (item.contentChunks ?? []).slice(0, 35);
+    const fileDocRef = doc(db, 'pairings', pairingId, 'folders', folderId, 'files', fileId);
+    try {
+      await setDoc(fileDocRef, {
+        name: item.name.slice(0, 140) || `File_${idx + 1}`,
+        relativePath: item.relativePath.slice(0, 240) || item.name.slice(0, 140),
+        mimeType: item.mimeType.slice(0, 80) || 'application/octet-stream',
+        fileKind: item.fileKind,
+        sizeBytes: Math.max(0, Math.min(5_000_000_000, Math.round(item.sizeBytes || 0))),
+        previewDataUrl: item.previewDataUrl.slice(0, 740_000),
+        hasPreview: true,
+        chunkCount: chunks.length,
+        createdAt: serverTimestamp(),
+      });
+
+      // Commit 2 chunks (~1.1 MB) per batch to stay cleanly below Firestore's 10 MB batch limit
+      for (let c = 0; c < chunks.length; c += 2) {
+        const batch = writeBatch(db);
+        for (let k = c; k < Math.min(c + 2, chunks.length); k++) {
+          const chunkId = `ck_${String(k).padStart(3, '0')}`;
+          batch.set(
+            doc(db, 'pairings', pairingId, 'folders', folderId, 'files', fileId, 'chunks', chunkId),
+            {
+              chunkIndex: k,
+              data: chunks[k].slice(0, 690_000),
+              createdAt: serverTimestamp(),
+            }
+          );
+        }
+        await batch.commit();
+      }
+      uploaded += 1;
+      onProgress?.(uploaded, total);
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        OperationType.WRITE,
+        `pairings/${pairingId}/folders/${folderId}/files/${fileId}`
+      );
+    }
+  }
+
+  // 2. Upload inline photos & small PDFs/audio (batches of 4 to stay under 10 MB batch ceiling)
+  const writeBatched = async (
     entries: Array<{ item: UploadableFolderFileInput; idx: number }>,
-    chunkSize: number
+    batchSize: number
   ) => {
-    for (let start = 0; start < entries.length; start += chunkSize) {
-      const chunk = entries.slice(start, start + chunkSize);
+    for (let start = 0; start < entries.length; start += batchSize) {
+      const slice = entries.slice(start, start + batchSize);
       const batch = writeBatch(db);
-      chunk.forEach(({ item, idx }) => {
+      slice.forEach(({ item, idx }) => {
         const fileId = `fl_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
         batch.set(doc(db, 'pairings', pairingId, 'folders', folderId, 'files', fileId), {
           name: item.name.slice(0, 140) || `File_${idx + 1}`,
@@ -1620,14 +1688,15 @@ export async function uploadFolderFiles(
           mimeType: item.mimeType.slice(0, 80) || 'application/octet-stream',
           fileKind: item.fileKind,
           sizeBytes: Math.max(0, Math.min(5_000_000_000, Math.round(item.sizeBytes || 0))),
-          previewDataUrl: item.previewDataUrl.slice(0, 350_000),
+          previewDataUrl: item.previewDataUrl.slice(0, 740_000),
           hasPreview: Boolean(item.hasPreview && item.previewDataUrl.length > 0),
+          chunkCount: 0,
           createdAt: serverTimestamp(),
         });
       });
       try {
         await batch.commit();
-        uploaded += chunk.length;
+        uploaded += slice.length;
         onProgress?.(uploaded, total);
       } catch (error) {
         handleFirestoreError(
@@ -1639,9 +1708,44 @@ export async function uploadFolderFiles(
     }
   };
 
-  await writeChunks(withPreview, 8);
-  await writeChunks(metaOnly, 100);
+  await writeBatched(withPreview, 4);
+  await writeBatched(metaOnly, 100);
   return uploaded;
+}
+
+export async function loadSharedFolderFileDataUrl(
+  mode: SyncMode,
+  pairingId: string,
+  folderId: string,
+  file: SharedFolderFile
+): Promise<string> {
+  const chunkCount = file.chunkCount ?? 0;
+  if (chunkCount <= 0) {
+    return file.previewDataUrl || '';
+  }
+
+  if (mode === 'local') {
+    const store = readLocalStore();
+    const rawChunks = store[pairingId]?.folderFileChunks?.[`${folderId}:${file.id}`] ?? [];
+    if (rawChunks.length === 0) return file.previewDataUrl || '';
+    return rawChunks.join('');
+  }
+
+  const chunksPath = `pairings/${pairingId}/folders/${folderId}/files/${file.id}/chunks`;
+  try {
+    const snap = await getDocs(collection(db, chunksPath));
+    const ordered: Array<{ chunkIndex: number; data: string }> = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        chunkIndex: Number(data.chunkIndex ?? 0),
+        data: String(data.data ?? ''),
+      };
+    });
+    const reassembled = reassembleChunksToDataUrl(ordered);
+    return reassembled || file.previewDataUrl || '';
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, chunksPath);
+  }
 }
 
 export function subscribeToFolderFiles(
@@ -1658,7 +1762,7 @@ export function subscribeToFolderFiles(
   }
 
   const path = `pairings/${pairingId}/folders/${folderId}/files`;
-  const q = query(collection(db, path), limit(500));
+  const q = query(collection(db, path), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -1673,19 +1777,23 @@ export function subscribeToFolderFiles(
           kindRaw === 'document'
             ? kindRaw
             : 'other';
+        const chunkCount = Math.max(0, Number(data.chunkCount ?? 0));
+        const previewDataUrl = String(data.previewDataUrl ?? '');
         return {
           id: d.id,
+          folderId,
           name: String(data.name ?? 'Untitled'),
           relativePath: String(data.relativePath ?? data.name ?? ''),
           mimeType: String(data.mimeType ?? 'application/octet-stream'),
           fileKind,
           sizeBytes: Number(data.sizeBytes ?? 0),
-          previewDataUrl: String(data.previewDataUrl ?? ''),
-          hasPreview: Boolean(data.hasPreview && data.previewDataUrl),
+          previewDataUrl,
+          hasPreview: Boolean(data.hasPreview && (previewDataUrl || chunkCount > 0)),
+          chunkCount,
           createdAtMs: toMs(data.createdAt),
         };
       });
-      // Sort previewable photos first, then alphabetically by filename
+      // Sort viewable/playable media first, then alphabetically by filename
       list.sort((a, b) => {
         if (a.hasPreview !== b.hasPreview) return a.hasPreview ? -1 : 1;
         return a.name.localeCompare(b.name);
@@ -1887,7 +1995,7 @@ export function subscribeToContacts(
   }
 
   const path = `pairings/${pairingId}/contacts`;
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(1000));
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
@@ -1930,7 +2038,7 @@ export function subscribeToSignals(
   }
 
   const path = `pairings/${pairingId}/signals`;
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(50));
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(25));
   return onSnapshot(
     q,
     (snap) => {
@@ -1974,7 +2082,7 @@ export function subscribeToApps(
   }
 
   const path = `pairings/${pairingId}/apps`;
-  const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(100));
+  const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(60));
   return onSnapshot(
     q,
     (snap) => {
@@ -2021,7 +2129,7 @@ export function subscribeToMessages(
   }
 
   const path = `pairings/${pairingId}/messages`;
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(150));
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -2340,7 +2448,7 @@ export function subscribeToCallLogs(
   }
 
   const path = `pairings/${pairingId}/callLogs`;
-  const q = query(collection(db, path), orderBy('calledAtMs', 'desc'), limit(150));
+  const q = query(collection(db, path), orderBy('calledAtMs', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -2474,7 +2582,7 @@ export function subscribeToNotifications(
   }
 
   const path = `pairings/${pairingId}/notifications`;
-  const q = query(collection(db, path), orderBy('postedAtMs', 'desc'), limit(100));
+  const q = query(collection(db, path), orderBy('postedAtMs', 'desc'), limit(60));
   return onSnapshot(
     q,
     (snap) => {

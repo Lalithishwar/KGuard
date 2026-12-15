@@ -18,6 +18,7 @@ import {
   deleteMonitoredMessage,
   deleteWaitingPairing,
   loadActivePairingsForRole,
+  loadSharedFolderFileDataUrl,
   logChildAppUsage,
   lookupWaitingPairing,
   markCallTrusted,
@@ -1218,6 +1219,9 @@ function KinGuardApp() {
             }}
             subscribeFolderFiles={(folderId, cb) =>
               subscribeToFolderFiles(syncMode, session.id, folderId, cb)
+            }
+            loadFolderFileContent={(folderId, file) =>
+              loadSharedFolderFileDataUrl(syncMode, session.id, folderId, file)
             }
             onStopSupervision={async () => {
               await revokeSupervision(syncMode, session.id);

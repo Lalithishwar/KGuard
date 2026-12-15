@@ -43,7 +43,11 @@ import type {
   SyncMode,
   TrackedApp,
 } from '../types';
-import { formatCoordinates, formatRelativeTime } from '../utils/pairing';
+import {
+  formatCoordinates,
+  formatRelativeTime,
+  haversineDistanceMeters,
+} from '../utils/pairing';
 import {
   formatCoolingOffRemaining,
   formatDurationMinutes,
@@ -256,6 +260,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   const isNativeApk = useMemo(() => isNativeAndroidApk(), []);
 
   const lastGpsPushRef = useRef<number>(0);
+  const lastGpsCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
   const onPublishRef = useRef(onPublishLocation);
   onPublishRef.current = onPublishLocation;
   const allowLocationRef = useRef(session.allowLocation);
@@ -567,8 +572,17 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const now = Date.now();
-        if (now - lastGpsPushRef.current < 10_000) return;
+        const elapsed = now - lastGpsPushRef.current;
+        const prev = lastGpsCoordsRef.current;
+        const movedMeters = prev
+          ? haversineDistanceMeters(prev, { lat: pos.coords.latitude, lng: pos.coords.longitude })
+          : Infinity;
+        // Quota-efficient GPS throttle: write at most every 15s while moving (>= 25m),
+        // or every 60s while stationary (instant Parent location_request still overrides immediately)
+        const minIntervalMs = movedMeters >= 15 ? 8_000 : 25_000;
+        if (elapsed < minIntervalMs) return;
         lastGpsPushRef.current = now;
+        lastGpsCoordsRef.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         setGpsStatus('Live GPS active');
         void onPublishRef
           .current({
@@ -862,25 +876,41 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
       const totalToIndex = Math.min(files.length, 500);
       const preparedEntries: UploadableFolderFileInput[] = [];
       let imagePreviewsBuilt = 0;
+      let mediaPreviewsBuilt = 0;
       let docPreviewsBuilt = 0;
 
       for (let i = 0; i < totalToIndex; i++) {
         const file = files[i];
         if (!file) continue;
+        const lowerName = file.name.toLowerCase();
         const isImg =
           file.type.startsWith('image/') ||
-          /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
-        const allowPreview = isImg
-          ? imagePreviewsBuilt < 40
-          : docPreviewsBuilt < 10 && file.size <= 160 * 1024;
+          /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(lowerName);
+        const isVideoOrAudio =
+          file.type.startsWith('video/') ||
+          file.type.startsWith('audio/') ||
+          /\.(mp4|mov|mkv|webm|avi|3gp|m4v|mp3|wav|m4a|aac|ogg|flac|opus)$/i.test(lowerName);
+        const isDocOrPdf =
+          file.type === 'application/pdf' ||
+          file.type.startsWith('text/') ||
+          /\.(pdf|doc|docx|txt|rtf|xls|xlsx|ppt|pptx|csv|md|json|xml)$/i.test(lowerName);
 
-        if (i % 6 === 0 || i === totalToIndex - 1) {
-          setFolderProgressText(`Preparing photos & files (${i + 1} / ${totalToIndex})…`);
+        const allowPreview = isImg
+          ? imagePreviewsBuilt < 120
+          : isVideoOrAudio
+          ? mediaPreviewsBuilt < 25
+          : isDocOrPdf
+          ? docPreviewsBuilt < 40
+          : false;
+
+        if (i % 4 === 0 || i === totalToIndex - 1) {
+          setFolderProgressText(`Preparing photos, videos & PDFs (${i + 1} / ${totalToIndex})…`);
         }
 
         const entry = await prepareUploadableFileEntry(file, i, allowPreview);
         if (entry.hasPreview) {
           if (entry.fileKind === 'image') imagePreviewsBuilt++;
+          else if (entry.fileKind === 'video' || entry.fileKind === 'audio') mediaPreviewsBuilt++;
           else docPreviewsBuilt++;
         }
         preparedEntries.push(entry);
@@ -891,11 +921,12 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         setFolderProgressText(`Uploading ${done} / ${total} files…`);
       });
 
+      const playableCount = imagePreviewsBuilt + mediaPreviewsBuilt + docPreviewsBuilt;
       setCustomFolderName('');
       setShowFolderModal(false);
       showToast(
         `Shared "${payload.name}" (${preparedEntries.length} files${
-          imagePreviewsBuilt > 0 ? `, ${imagePreviewsBuilt} viewable photo${imagePreviewsBuilt === 1 ? '' : 's'}` : ''
+          playableCount > 0 ? `, ${playableCount} viewable/playable` : ''
         }) with ${session.parentLabel}.`
       );
     } catch (err) {

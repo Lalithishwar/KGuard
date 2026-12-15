@@ -420,8 +420,9 @@
           "enum": ["image", "pdf", "video", "audio", "document", "other"]
         },
         "sizeBytes": { "type": "number" },
-        "previewDataUrl": { "type": "string", "maxLength": 350000 },
+        "previewDataUrl": { "type": "string", "maxLength": 750000 },
         "hasPreview": { "type": "boolean" },
+        "chunkCount": { "type": "number", "description": "Optional number of ordered base64 chunks in the chunks subcollection (0 if inline only)." },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -434,6 +435,17 @@
         "hasPreview",
         "createdAt"
       ]
+    },
+    "SharedFileChunk": {
+      "title": "SharedFileChunk",
+      "description": "Ordered base64 data chunk for playable videos, audio recordings, and multi-MB PDFs/documents inside a child-shared folder.",
+      "type": "object",
+      "properties": {
+        "chunkIndex": { "type": "number" },
+        "data": { "type": "string", "maxLength": 700000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chunkIndex", "data", "createdAt"]
     }
   },
   "firestore": {
@@ -483,7 +495,11 @@
     },
     "/pairings/{pairingId}/folders/{folderId}/files/{fileId}": {
       "schema": { "$ref": "#/entities/SharedFolderFile" },
-      "description": "Individual files and viewable photo previews inside a child-granted Android folder."
+      "description": "Individual files and viewable photo/video/PDF previews inside a child-granted Android folder."
+    },
+    "/pairings/{pairingId}/folders/{folderId}/files/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/SharedFileChunk" },
+      "description": "Ordered binary chunks for playable videos, audio, and multi-MB PDFs/documents."
     }
   }
 }

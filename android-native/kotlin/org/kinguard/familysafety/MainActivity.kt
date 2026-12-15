@@ -39,6 +39,9 @@ class MainActivity : BridgeActivity() {
 
         @Volatile
         var pendingAuthPayloadJson: String? = null
+
+        @Volatile
+        var pendingAutoStreamWake: Boolean = false
     }
 
     private var pendingWebPermissionRequest: PermissionRequest? = null
@@ -207,7 +210,9 @@ class MainActivity : BridgeActivity() {
     }
 
     private fun applyWakeFlagsIfNeeded(incomingIntent: Intent?) {
-        if (incomingIntent?.getBooleanExtra(EXTRA_AUTO_STREAM, false) != true) return
+        val isAutoStream = incomingIntent?.getBooleanExtra(EXTRA_AUTO_STREAM, false) == true || pendingAutoStreamWake
+        if (!isAutoStream) return
+        pendingAutoStreamWake = true
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)
@@ -221,15 +226,21 @@ class MainActivity : BridgeActivity() {
             }
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-            runOnUiThread {
+            val dispatchWake = Runnable {
                 try {
-                    bridge?.webView?.evaluateJavascript(
+                    val webView = bridge?.webView
+                    webView?.onResume()
+                    webView?.resumeTimers()
+                    webView?.evaluateJavascript(
                         "window.dispatchEvent(new CustomEvent('kinguard-auto-stream-wake'));",
                         null
                     )
                 } catch (_: Exception) {
                 }
             }
+            runOnUiThread(dispatchWake)
+            window.decorView.postDelayed(dispatchWake, 1200L)
+            window.decorView.postDelayed(dispatchWake, 2800L)
         } catch (e: Exception) {
             Log.w(TAG, "applyWakeFlags warning: ${e.message}")
         }

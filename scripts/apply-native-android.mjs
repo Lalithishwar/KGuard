@@ -44,7 +44,7 @@ const MANIFEST_COMPONENTS_BLOCK = `
             android:name=".KinGuardForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="location|dataSync" />
+            android:foregroundServiceType="location|dataSync|camera|microphone" />
 
         <service
             android:name=".KinGuardNotificationListener"

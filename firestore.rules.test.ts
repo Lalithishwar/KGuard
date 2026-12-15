@@ -13,7 +13,7 @@ test('firestore.rules enforces default-deny catch-all and rules_version 2', () =
   assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
 });
 
-test('firestore.rules validates all 12 blueprint collections and Master Gate helpers', () => {
+test('firestore.rules validates all 13 blueprint collections and Master Gate helpers', () => {
   const expectedCollections = [
     'match /pairings/{pairingId}',
     'match /telemetry/{telemetryId}',
@@ -27,14 +27,16 @@ test('firestore.rules validates all 12 blueprint collections and Master Gate hel
     'match /messages/{messageId}',
     'match /folders/{folderId}',
     'match /files/{fileId}',
+    'match /chunks/{chunkId}',
   ];
   for (const col of expectedCollections) {
     assert.ok(rulesText.includes(col), `Missing match block: ${col}`);
   }
+  assert.ok(rulesText.includes('isValidSharedFileChunk'), 'Missing SharedFileChunk validator');
   assert.ok(rulesText.includes('location_request'), 'Missing location_request signal rule');
   assert.ok(rulesText.includes('unknown_caller'), 'Missing unknown_caller signal rule');
   assert.ok(rulesText.includes('stream_request'), 'Missing stream_request signal rule');
-  assert.equal(Object.keys(blueprint.firestore).length, 12);
+  assert.equal(Object.keys(blueprint.firestore).length, 13);
 });
 
 test('Dirty Dozen invariants: email_verified, terminal state lock, affectedKeys, request.time, array bounds, and Master Gate permissions', () => {

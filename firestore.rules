@@ -300,6 +300,7 @@ service cloud.firestore {
           'sizeBytes',
           'previewDataUrl',
           'hasPreview',
+          'chunkCount',
           'createdAt'
         ]) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
@@ -307,8 +308,17 @@ service cloud.firestore {
         data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 80 &&
         data.fileKind in ['image', 'pdf', 'video', 'audio', 'document', 'other'] &&
         data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 5000000000 &&
-        data.previewDataUrl is string && data.previewDataUrl.size() <= 350000 &&
+        data.previewDataUrl is string && data.previewDataUrl.size() <= 750000 &&
         data.hasPreview is bool &&
+        (!('chunkCount' in data) || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 36)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSharedFileChunk(data) {
+      return data.keys().hasAll(['chunkIndex', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['chunkIndex', 'data', 'createdAt']) &&
+        data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 35 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 700000 &&
         data.createdAt is timestamp;
     }
 
@@ -1000,6 +1010,63 @@ service cloud.firestore {
             isValidId(fileId) &&
             exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
             get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+
+          // -------------------------------------------------------------------
+          // Nested Subcollection: .../files/{fileId}/chunks/{chunkId}
+          // Ordered base64 chunks for playable videos, audio & multi-MB PDFs
+          // -------------------------------------------------------------------
+          match /chunks/{chunkId} {
+            allow get: if isSignedIn() &&
+              isValidPairingId(pairingId) &&
+              isValidId(folderId) &&
+              isValidId(fileId) &&
+              isValidId(chunkId) &&
+              exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+                (
+                  get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+                  get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+                  exists(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)) &&
+                  get(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)).data.isShared == true
+                )
+              );
+
+            allow list: if isSignedIn() &&
+              isValidPairingId(pairingId) &&
+              isValidId(folderId) &&
+              isValidId(fileId) &&
+              exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+                get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid ||
+                (
+                  get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+                  get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true &&
+                  exists(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)) &&
+                  get(/databases/$(database)/documents/pairings/$(pairingId)/folders/$(folderId)).data.isShared == true
+                )
+              );
+
+            allow create: if isVerified() &&
+              isValidPairingId(pairingId) &&
+              isValidId(folderId) &&
+              isValidId(fileId) &&
+              isValidId(chunkId) &&
+              isValidSharedFileChunk(incoming()) &&
+              incoming().createdAt == request.time &&
+              exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowFolders == true;
+
+            allow delete: if isVerified() &&
+              isValidPairingId(pairingId) &&
+              isValidId(folderId) &&
+              isValidId(fileId) &&
+              isValidId(chunkId) &&
+              exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+          }
         }
       }
 

@@ -104,6 +104,7 @@ interface ParentDashboardProps {
     folderId: string,
     onUpdate: (files: SharedFolderFile[]) => void
   ) => () => void;
+  loadFolderFileContent?: (folderId: string, file: SharedFolderFile) => Promise<string>;
   onStopSupervision: () => Promise<void>;
   onSwitchToChildLocal?: () => void;
 }
@@ -144,6 +145,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
   onPurgeExpiredMessages,
   onMarkCallTrusted,
   subscribeFolderFiles,
+  loadFolderFileContent,
   onStopSupervision,
   onSwitchToChildLocal,
 }) => {
@@ -1084,6 +1086,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
               session={session}
               folders={folders}
               subscribeFolderFiles={subscribeFolderFiles}
+              loadFolderFileContent={loadFolderFileContent}
             />
           )}
 

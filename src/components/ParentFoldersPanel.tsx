@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  ExternalLink,
   Eye,
   File,
   FileAudio,
@@ -11,13 +12,20 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Loader2,
+  Play,
   Search,
   ShieldOff,
   X,
 } from 'lucide-react';
 import type { FolderFileKind, PairingSession, SharedFolder, SharedFolderFile } from '../types';
 import { formatRelativeTime } from '../utils/pairing';
-import { classifyFileKind, formatFileSize, getFileKindLabel } from '../utils/fileMedia';
+import {
+  classifyFileKind,
+  dataUrlToBlobUrl,
+  formatFileSize,
+  getFileKindLabel,
+} from '../utils/fileMedia';
 
 interface ParentFoldersPanelProps {
   session: PairingSession;
@@ -26,6 +34,7 @@ interface ParentFoldersPanelProps {
     folderId: string,
     onUpdate: (files: SharedFolderFile[]) => void
   ) => () => void;
+  loadFolderFileContent?: (folderId: string, file: SharedFolderFile) => Promise<string>;
 }
 
 type KindFilter = 'all' | 'image' | 'docs' | 'video' | 'other';
@@ -49,7 +58,7 @@ function FileKindIcon({ kind, className = 'w-4 h-4' }: { kind: FolderFileKind; c
 
 function decodeTextDataUrl(dataUrl: string): string | null {
   try {
-    if (!dataUrl.startsWith('data:text/')) return null;
+    if (!dataUrl.startsWith('data:text/') && !dataUrl.startsWith('data:application/json')) return null;
     const commaIdx = dataUrl.indexOf(',');
     if (commaIdx === -1) return null;
     const meta = dataUrl.slice(0, commaIdx);
@@ -67,6 +76,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
   session,
   folders,
   subscribeFolderFiles,
+  loadFolderFileContent,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(folders[0]?.id ?? null);
   const [folderFiles, setFolderFiles] = useState<SharedFolderFile[]>([]);
@@ -74,7 +84,12 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [visibleLimit, setVisibleLimit] = useState(40);
+
   const [viewingFile, setViewingFile] = useState<SharedFolderFile | null>(null);
+  const [loadedDataUrl, setLoadedDataUrl] = useState<string>('');
+  const [resolvedBlobUrl, setResolvedBlobUrl] = useState<string>('');
+  const [loadingMedia, setLoadingMedia] = useState(false);
+  const [mediaLoadError, setMediaLoadError] = useState<string | null>(null);
 
   // Keep expandedId valid if folders list changes
   useEffect(() => {
@@ -107,6 +122,67 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
     };
   }, [expandedId, subscribeFolderFiles, session.allowFolders]);
 
+  // Fetch chunked content on demand & create real Blob URL for Android WebView video/audio/PDF playback
+  useEffect(() => {
+    let cancelled = false;
+    let activeBlobToRevoke = '';
+
+    setLoadedDataUrl('');
+    setResolvedBlobUrl('');
+    setMediaLoadError(null);
+
+    if (!viewingFile) {
+      setLoadingMedia(false);
+      return;
+    }
+
+    const resolveContent = async () => {
+      const targetFolderId = viewingFile.folderId || expandedId || '';
+      const hasChunks = (viewingFile.chunkCount ?? 0) > 0;
+      let rawDataUrl = viewingFile.previewDataUrl || '';
+
+      if (hasChunks && loadFolderFileContent && targetFolderId) {
+        setLoadingMedia(true);
+        try {
+          rawDataUrl = await loadFolderFileContent(targetFolderId, viewingFile);
+        } catch (err) {
+          if (!cancelled) {
+            setMediaLoadError(
+              err instanceof Error ? err.message : 'Unable to load file chunks from cloud.'
+            );
+          }
+          setLoadingMedia(false);
+          return;
+        }
+      }
+
+      if (cancelled) return;
+      setLoadedDataUrl(rawDataUrl);
+
+      if (rawDataUrl) {
+        const blobResult = dataUrlToBlobUrl(rawDataUrl, viewingFile.mimeType);
+        if (blobResult?.blobUrl) {
+          activeBlobToRevoke = blobResult.blobUrl;
+          setResolvedBlobUrl(blobResult.blobUrl);
+        }
+      }
+      setLoadingMedia(false);
+    };
+
+    void resolveContent();
+
+    return () => {
+      cancelled = true;
+      if (activeBlobToRevoke) {
+        try {
+          URL.revokeObjectURL(activeBlobToRevoke);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, [viewingFile, expandedId, loadFolderFileContent]);
+
   const activeFolder = useMemo(
     () => folders.find((f) => f.id === expandedId) ?? null,
     [folders, expandedId]
@@ -120,6 +196,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
       const cleanName = raw.replace(/\s*\([^)]*\)\s*$/, '').trim() || raw;
       return {
         id: `legacy_${idx}`,
+        folderId: activeFolder.id,
         name: cleanName,
         relativePath: `${activeFolder.name}/${cleanName}`,
         mimeType: 'application/octet-stream',
@@ -127,6 +204,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
         sizeBytes: 0,
         previewDataUrl: '',
         hasPreview: false,
+        chunkCount: 0,
         createdAtMs: activeFolder.updatedAtMs,
       };
     });
@@ -175,9 +253,14 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
   );
 
   const viewingTextPreview = useMemo(() => {
-    if (!viewingFile?.previewDataUrl) return null;
-    return decodeTextDataUrl(viewingFile.previewDataUrl);
-  }, [viewingFile]);
+    const src = loadedDataUrl || viewingFile?.previewDataUrl || '';
+    if (!src) return null;
+    return decodeTextDataUrl(src);
+  }, [loadedDataUrl, viewingFile]);
+
+  const isPlayableOrOpenable = (file: SharedFolderFile): boolean => {
+    return Boolean(file.hasPreview && (file.previewDataUrl || (file.chunkCount ?? 0) > 0));
+  };
 
   if (!session.allowFolders) {
     return (
@@ -196,6 +279,16 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
     );
   }
 
+  const effectiveMediaSrc = resolvedBlobUrl || loadedDataUrl || viewingFile?.previewDataUrl || '';
+  const isVideoFile = viewingFile?.fileKind === 'video';
+  const hasPlayableVideo = Boolean(
+    isVideoFile &&
+      ((viewingFile?.chunkCount ?? 0) > 0 ||
+        (loadedDataUrl && loadedDataUrl.startsWith('data:video/')))
+  );
+  const isAudioFile = viewingFile?.fileKind === 'audio';
+  const isPdfFile = viewingFile?.fileKind === 'pdf';
+
   return (
     <section className="bg-white border border-[#E5E9F0] rounded-2xl p-4 sm:p-6 space-y-5 min-w-0 overflow-hidden">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
@@ -204,8 +297,8 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
             Shared Android Folders ({folders.length})
           </h2>
           <p className="text-xs text-[#4B5563] leading-relaxed">
-            Browse every file shared by {session.childLabel}. Tap any photo or supported file to
-            open it full-screen and save it to your phone.
+            Browse every file shared by {session.childLabel}. Tap any photo, video, audio recording,
+            or PDF to play, view full-screen, or save directly to your phone.
           </p>
         </div>
       </div>
@@ -216,7 +309,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
           <p className="text-sm font-medium text-[#111827]">No folders shared yet</p>
           <p className="text-xs text-[#6B7280] max-w-sm mx-auto">
             On your child&rsquo;s KinGuard dashboard, tap <strong>Share Folder</strong> to upload
-            photos, PDFs, and files from Downloads, Screenshots, or School Notes.
+            photos, playable videos, audio recordings, and PDFs.
           </p>
         </div>
       ) : (
@@ -282,7 +375,8 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                         <div className="flex items-center gap-1.5 text-xs text-[#4B5563] bg-white border border-[#E5E9F0] rounded-xl px-3 py-2 shrink-0">
                           <HardDrive className="w-3.5 h-3.5 text-[#0D6E6E]" />
                           <span className="font-mono tabular-nums font-medium">
-                            {filteredFiles.length} shown / {Math.max(folder.fileCount, effectiveFiles.length)} total
+                            {filteredFiles.length} shown /{' '}
+                            {Math.max(folder.fileCount, effectiveFiles.length)} total
                           </span>
                         </div>
                       </div>
@@ -293,7 +387,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                           { id: 'image' as const, label: `Photos (${counts.image})` },
                           { id: 'docs' as const, label: `PDFs & Docs (${counts.docs})` },
                           { id: 'video' as const, label: `Videos (${counts.video})` },
-                          { id: 'other' as const, label: `Other (${counts.other})` },
+                          { id: 'other' as const, label: `Audio & Other (${counts.other})` },
                         ].map((chip) => (
                           <button
                             key={chip.id}
@@ -321,8 +415,9 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                           No files synced in this folder yet
                         </p>
                         <p className="text-xs text-[#6B7280]">
-                          On the child device, tap <strong>Share Folder → Select Files from Phone</strong>{' '}
-                          to upload viewable photos, PDFs, and full file listings.
+                          On the child device, tap{' '}
+                          <strong>Share Folder → Select Files from Phone</strong> to upload viewable
+                          photos, playable videos, audio, and PDFs.
                         </p>
                       </div>
                     ) : filteredFiles.length === 0 ? (
@@ -344,7 +439,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                               data-testid="folder-photo-grid"
                               className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5"
                             >
-                              {previewablePhotos.slice(0, 24).map((photo) => (
+                              {previewablePhotos.slice(0, 36).map((photo) => (
                                 <button
                                   key={photo.id}
                                   type="button"
@@ -374,7 +469,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                           </div>
                         )}
 
-                        {/* Full Readable File List (Never Cut Off, Mobile-First) */}
+                        {/* Full Readable File List */}
                         <div className="space-y-2">
                           <div className="text-xs font-semibold text-[#374151]">
                             All Files ({filteredFiles.length})
@@ -384,25 +479,36 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                             className="divide-y divide-[#E5E9F0] bg-white rounded-xl border border-[#E5E9F0] overflow-hidden"
                           >
                             {displayedListFiles.map((file) => {
-                              const canOpen = file.hasPreview && Boolean(file.previewDataUrl);
+                              const canOpen = isPlayableOrOpenable(file);
+                              const hasThumb =
+                                Boolean(file.previewDataUrl) &&
+                                (file.fileKind === 'image' ||
+                                  (file.fileKind === 'video' &&
+                                    file.previewDataUrl.startsWith('data:image/')));
+
                               return (
                                 <li
                                   key={file.id}
                                   className="p-3.5 flex items-start justify-between gap-3 hover:bg-[#F9FAFB] transition-colors"
                                 >
                                   <div className="flex items-start gap-3 min-w-0 flex-1">
-                                    {file.fileKind === 'image' && canOpen ? (
+                                    {hasThumb ? (
                                       <button
                                         type="button"
                                         onClick={() => setViewingFile(file)}
-                                        aria-label={`Preview ${file.name}`}
-                                        className="w-11 h-11 rounded-lg overflow-hidden border border-[#E5E9F0] shrink-0 bg-[#F3F4F6] cursor-pointer"
+                                        aria-label={`Open ${file.name}`}
+                                        className="relative w-12 h-12 rounded-lg overflow-hidden border border-[#E5E9F0] shrink-0 bg-[#111827] cursor-pointer"
                                       >
                                         <img
                                           src={file.previewDataUrl}
                                           alt={file.name}
                                           className="w-full h-full object-cover"
                                         />
+                                        {file.fileKind === 'video' && (
+                                          <span className="absolute inset-0 bg-black/35 flex items-center justify-center text-white">
+                                            <Play className="w-4 h-4 fill-current" />
+                                          </span>
+                                        )}
                                       </button>
                                     ) : (
                                       <div className="w-10 h-10 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] flex items-center justify-center shrink-0">
@@ -445,12 +551,29 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                                         onClick={() => setViewingFile(file)}
                                         className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                                       >
-                                        <Eye className="w-3.5 h-3.5" />
-                                        Open
+                                        {file.fileKind === 'video' || file.fileKind === 'audio' ? (
+                                          <>
+                                            <Play className="w-3.5 h-3.5 fill-current" />
+                                            Play
+                                          </>
+                                        ) : file.fileKind === 'pdf' ? (
+                                          <>
+                                            <FileText className="w-3.5 h-3.5" />
+                                            Open PDF
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Eye className="w-3.5 h-3.5" />
+                                            Open
+                                          </>
+                                        )}
                                       </button>
                                     ) : (
-                                      <span className="text-[11px] font-medium text-[#6B7280] bg-[#F3F4F6] px-2.5 py-1 rounded-lg whitespace-nowrap">
-                                        Indexed
+                                      <span
+                                        title="Re-share this folder on the child phone to upload playable media (videos/audio up to 14 MB, PDFs up to 12 MB)"
+                                        className="text-[11px] font-medium text-[#6B7280] bg-[#F3F4F6] px-2.5 py-1 rounded-lg whitespace-nowrap"
+                                      >
+                                        {file.sizeBytes > 14 * 1024 * 1024 ? 'Over 14 MB' : 'Re-share to View'}
                                       </span>
                                     )}
                                   </div>
@@ -478,11 +601,12 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
                             </div>
                           )}
 
-                          {folderFiles.length === 0 && activeFolder && activeFolder.sampleFiles.length > 0 && (
+                          {effectiveFiles.some((f) => !isPlayableOrOpenable(f)) && (
                             <p className="text-[11px] text-[#6B7280] pt-1">
-                              Showing legacy folder summary. Re-share this folder from{' '}
-                              {session.childLabel} to index up to 500 files with clickable photo
-                              previews.
+                              Files synced before today show <strong>Re-share to View</strong>.
+                              Re-share the folder once on {session.childLabel} to enable full
+                              in-app Video playback, Audio player, HD Photos, and PDF opening (up to
+                              14 MB per file).
                             </p>
                           )}
                         </div>
@@ -496,7 +620,7 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
         </div>
       )}
 
-      {/* Full-Screen Photo & File Viewer Lightbox Modal */}
+      {/* Full-Screen Photo, Video, Audio & PDF Viewer Lightbox Modal */}
       {viewingFile && (
         <div
           role="dialog"
@@ -530,29 +654,82 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-auto bg-[#111827] flex items-center justify-center p-4 min-h-[240px]">
-              {viewingFile.fileKind === 'image' && viewingFile.previewDataUrl ? (
+            <div className="flex-1 overflow-auto bg-[#0F172A] flex items-center justify-center p-4 min-h-[260px]">
+              {loadingMedia ? (
+                <div className="text-center text-white space-y-3 py-10">
+                  <Loader2 className="w-8 h-8 animate-spin text-[#5EEAD4] mx-auto" />
+                  <p className="text-sm font-semibold">
+                    Loading {getFileKindLabel(viewingFile.fileKind)} from cloud…
+                  </p>
+                  <p className="text-xs text-[#94A3B8]">
+                    Reassembling {viewingFile.chunkCount ?? 1} encrypted chunks
+                  </p>
+                </div>
+              ) : mediaLoadError ? (
+                <div className="text-center text-white space-y-2 p-6">
+                  <p className="text-sm font-semibold text-red-300">Could not load media</p>
+                  <p className="text-xs text-[#CBD5E1]">{mediaLoadError}</p>
+                </div>
+              ) : viewingFile.fileKind === 'image' && effectiveMediaSrc ? (
                 <img
-                  src={viewingFile.previewDataUrl}
+                  src={effectiveMediaSrc}
                   alt={viewingFile.name}
                   className="max-w-full max-h-[65vh] object-contain rounded-lg bg-white"
                 />
+              ) : isVideoFile && hasPlayableVideo && effectiveMediaSrc ? (
+                <video
+                  controls
+                  playsInline
+                  autoPlay
+                  src={effectiveMediaSrc}
+                  poster={
+                    viewingFile.previewDataUrl.startsWith('data:image/')
+                      ? viewingFile.previewDataUrl
+                      : undefined
+                  }
+                  className="w-full max-h-[65vh] rounded-xl bg-black"
+                />
+              ) : isVideoFile && viewingFile.previewDataUrl.startsWith('data:image/') ? (
+                <div className="text-center space-y-3">
+                  <img
+                    src={viewingFile.previewDataUrl}
+                    alt={viewingFile.name}
+                    className="max-w-full max-h-[52vh] object-contain rounded-lg mx-auto"
+                  />
+                  <p className="text-xs text-[#CBD5E1]">
+                    Video preview frame captured (original video is over 14 MB cloud play limit).
+                  </p>
+                </div>
+              ) : isAudioFile && effectiveMediaSrc ? (
+                <div className="w-full max-w-md bg-[#1E293B] border border-[#334155] rounded-2xl p-6 text-center space-y-4">
+                  <div className="w-14 h-14 rounded-2xl bg-[#0D6E6E]/25 text-[#5EEAD4] flex items-center justify-center mx-auto">
+                    <FileAudio className="w-7 h-7" />
+                  </div>
+                  <p className="text-sm font-semibold text-white break-words">{viewingFile.name}</p>
+                  <audio controls autoPlay src={effectiveMediaSrc} className="w-full" />
+                </div>
               ) : viewingTextPreview !== null ? (
                 <pre className="w-full max-h-[60vh] overflow-auto bg-white text-[#111827] p-4 rounded-xl text-xs sm:text-sm font-mono whitespace-pre-wrap break-words">
                   {viewingTextPreview}
                 </pre>
-              ) : viewingFile.fileKind === 'pdf' && viewingFile.previewDataUrl ? (
-                <iframe
-                  title={viewingFile.name}
-                  src={viewingFile.previewDataUrl}
-                  className="w-full h-[60vh] bg-white rounded-xl"
-                />
+              ) : isPdfFile && effectiveMediaSrc ? (
+                <div className="w-full space-y-3">
+                  <iframe
+                    title={viewingFile.name}
+                    src={effectiveMediaSrc}
+                    className="w-full h-[58vh] bg-white rounded-xl"
+                  />
+                  <p className="text-[11px] text-center text-[#CBD5E1]">
+                    On Android phones, tap <strong>Open / Save on Phone</strong> below if the
+                    built-in PDF viewer prefers native full-screen viewing.
+                  </p>
+                </div>
               ) : (
                 <div className="text-center text-white space-y-2 p-6">
                   <FileText className="w-10 h-10 mx-auto text-teal-300" />
-                  <p className="text-sm font-semibold">Preview ready to download</p>
+                  <p className="text-sm font-semibold">File ready to open &amp; download</p>
                   <p className="text-xs text-gray-300">
-                    Tap Save / Download below to open this file with your Android phone&rsquo;s
+                    Tap Save / Open on Phone below to launch this file in your phone&rsquo;s native
                     viewer.
                   </p>
                 </div>
@@ -560,19 +737,28 @@ export const ParentFoldersPanel: React.FC<ParentFoldersPanelProps> = ({
             </div>
 
             <div className="px-4 sm:px-5 py-3.5 border-t border-[#E5E9F0] bg-white flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs text-[#6B7280]">
-                Shared from {session.childLabel}
-              </span>
-              <div className="flex items-center gap-2">
-                {viewingFile.previewDataUrl && (
-                  <a
-                    href={viewingFile.previewDataUrl}
-                    download={viewingFile.name}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Download className="w-4 h-4" />
-                    Save / Open on Phone
-                  </a>
+              <span className="text-xs text-[#6B7280]">Shared from {session.childLabel}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {effectiveMediaSrc && !loadingMedia && (
+                  <>
+                    <a
+                      href={effectiveMediaSrc}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#0D6E6E]/30 bg-[#F2FAFA] text-[#0D6E6E] text-xs font-semibold hover:bg-[#E6F4F4] inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                      Open Full Tab
+                    </a>
+                    <a
+                      href={effectiveMediaSrc}
+                      download={viewingFile.name}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-4 h-4" />
+                      Save / Open on Phone
+                    </a>
+                  </>
                 )}
                 <button
                   type="button"

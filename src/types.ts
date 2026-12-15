@@ -160,6 +160,7 @@ export interface SharedFolderFile {
   sizeBytes: number;
   previewDataUrl: string;
   hasPreview: boolean;
+  chunkCount?: number;
   createdAtMs: number;
 }
 
@@ -268,4 +269,5 @@ export interface LocalPairingRecord {
   messages: MonitoredMessage[];
   folders: SharedFolder[];
   folderFiles?: Record<string, SharedFolderFile[]>;
+  folderFileChunks?: Record<string, string[]>;
 }

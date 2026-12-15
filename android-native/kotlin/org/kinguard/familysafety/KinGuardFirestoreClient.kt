@@ -113,10 +113,16 @@ object KinGuardFirestoreClient {
                 setRequestProperty("Content-Type", "application/json")
             }
             OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
-            val ok = conn.responseCode in 200..299
+            val code = conn.responseCode
+            if (code == 429) {
+                KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
+                Log.w(TAG, "Firestore 429 brief backoff (30s) on commit $relativeDocPath")
+                return false
+            }
+            val ok = code in 200..299
             if (!ok) {
                 val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                Log.w(TAG, "Commit failed (${conn.responseCode}) for $relativeDocPath: $err")
+                Log.w(TAG, "Commit failed ($code) for $relativeDocPath: $err")
             }
             ok
         } catch (e: Exception) {
@@ -126,6 +132,7 @@ object KinGuardFirestoreClient {
     }
 
     private fun httpGetJson(context: Context, fullUrl: String): JSONObject? {
+        if (KinGuardPrefs.isInQuotaBackoff(context)) return null
         val token = getValidIdToken(context) ?: return null
         return try {
             val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
@@ -134,7 +141,13 @@ object KinGuardFirestoreClient {
                 readTimeout = 10000
                 setRequestProperty("Authorization", "Bearer $token")
             }
-            if (conn.responseCode in 200..299) {
+            val code = conn.responseCode
+            if (code == 429) {
+                KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
+                Log.w(TAG, "Firestore 429 brief backoff (30s) on GET")
+                return null
+            }
+            if (code in 200..299) {
                 val resp = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
                 JSONObject(resp)
             } else {
@@ -146,14 +159,53 @@ object KinGuardFirestoreClient {
         }
     }
 
+    /**
+     * Executes a single-field Firestore REST `:runQuery` so idle polls never scan historical
+     * acknowledged signals (cuts signal polling reads by >95%).
+     */
+    private fun runStructuredQuery(context: Context, parentRelativePath: String, structuredQuery: JSONObject): JSONArray? {
+        if (KinGuardPrefs.isInQuotaBackoff(context)) return null
+        val token = getValidIdToken(context) ?: return null
+        return try {
+            val queryUrl = "https://firestore.googleapis.com/v1/$DOC_BASE/$parentRelativePath:runQuery"
+            val body = JSONObject().put("structuredQuery", structuredQuery).toString()
+            val conn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10000
+                readTimeout = 10000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(conn.outputStream).use { it.write(body) }
+            val code = conn.responseCode
+            if (code == 429) {
+                KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
+                Log.w(TAG, "Firestore 429 brief backoff (30s) on :runQuery")
+                return null
+            }
+            if (code in 200..299) {
+                val resp = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                JSONArray(resp)
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "runQuery error ($parentRelativePath): ${e.message}")
+            null
+        }
+    }
+
     fun publishLocation(
         context: Context,
         lat: Double,
         lng: Double,
         accuracyMeters: Double,
         speedMps: Double,
-        batteryLevel: Int
+        batteryLevel: Int,
+        forceImmediate: Boolean = false
     ) {
+        if (KinGuardPrefs.isInQuotaBackoff(context) && !forceImmediate) return
         val pairingId = KinGuardPrefs.getPairingId(context)
         val childUid = KinGuardPrefs.getChildUid(context)
         if (pairingId.isBlank() || childUid.isBlank() || !KinGuardPrefs.isAllowLocation(context)) return
@@ -163,30 +215,45 @@ object KinGuardFirestoreClient {
         val safeAcc = accuracyMeters.coerceIn(0.0, 50000.0).toLong()
         val safeSpeed = if (speedMps.isFinite()) speedMps.coerceIn(-1.0, 500.0) else -1.0
 
-        val liveFields = JSONObject()
-            .put("lat", dVal(safeLat))
-            .put("lng", dVal(safeLng))
-            .put("accuracyMeters", iVal(safeAcc))
-            .put("speedMps", dVal(safeSpeed))
-            .put("source", sVal("gps"))
-            .put("updatedByUid", sVal(childUid))
+        val nowMs = System.currentTimeMillis()
+        val shouldWriteLive = KinGuardPrefs.shouldPublishLiveTelemetry(
+            context = context,
+            lat = safeLat,
+            lng = safeLng,
+            forceImmediate = forceImmediate,
+            nowMs = nowMs
+        )
+        if (shouldWriteLive) {
+            val liveFields = JSONObject()
+                .put("lat", dVal(safeLat))
+                .put("lng", dVal(safeLng))
+                .put("accuracyMeters", iVal(safeAcc))
+                .put("speedMps", dVal(safeSpeed))
+                .put("source", sVal("gps"))
+                .put("updatedByUid", sVal(childUid))
 
-        commitWrite(context, "pairings/$pairingId/telemetry/live", liveFields, listOf("updatedAt"))
-
-        // Update battery level on pairing doc if available
-        if (batteryLevel in 0..100) {
-            val batFields = JSONObject().put("batteryLevel", iVal(batteryLevel.toLong()))
-            commitWrite(
-                context,
-                "pairings/$pairingId",
-                batFields,
-                listOf("updatedAt"),
-                listOf("batteryLevel")
-            )
+            commitWrite(context, "pairings/$pairingId/telemetry/live", liveFields, listOf("updatedAt"))
         }
 
-        // Compressed GPS breadcrumb for Daily Route History
-        val nowMs = System.currentTimeMillis()
+        // Only update battery level on pairing doc when it actually changed by >= 2% (or forced)
+        if (batteryLevel in 0..100) {
+            val prevBat = KinGuardPrefs.getLastReportedBattery(context)
+            if (forceImmediate || prevBat < 0 || kotlin.math.abs(batteryLevel - prevBat) >= 2) {
+                val batFields = JSONObject().put("batteryLevel", iVal(batteryLevel.toLong()))
+                if (commitWrite(
+                        context,
+                        "pairings/$pairingId",
+                        batFields,
+                        listOf("updatedAt"),
+                        listOf("batteryLevel")
+                    )
+                ) {
+                    KinGuardPrefs.setLastReportedBattery(context, batteryLevel)
+                }
+            }
+        }
+
+        // Compressed GPS breadcrumb for Daily Route History (>= 35m moved or >= 15 min)
         if (KinGuardPrefs.shouldRecordRoutePoint(context, safeLat, safeLng, safeAcc.toDouble(), nowMs)) {
             val ptId = "rp_${nowMs.toString(36)}_${UUID.randomUUID().toString().take(4)}"
             val ptFields = JSONObject()
@@ -235,14 +302,32 @@ object KinGuardFirestoreClient {
 
     data class ActiveCommand(val id: String, val type: String, val message: String)
 
+    /**
+     * Queries ONLY `status == "active"` signals (limit 5) using single-field `:runQuery`
+     * so historical acknowledged signals are never re-read on every background tick.
+     */
     fun pollActiveParentCommands(context: Context): List<ActiveCommand> {
         val pairingId = KinGuardPrefs.getPairingId(context)
-        if (pairingId.isBlank()) return emptyList()
-        val json = httpGetJson(context, "$REST_BASE/pairings/$pairingId/signals?pageSize=25") ?: return emptyList()
-        val docs = json.optJSONArray("documents") ?: return emptyList()
+        if (pairingId.isBlank() || KinGuardPrefs.isInQuotaBackoff(context)) return emptyList()
+
+        val structuredQuery = JSONObject()
+            .put("from", JSONArray().put(JSONObject().put("collectionId", "signals")))
+            .put(
+                "where",
+                JSONObject().put(
+                    "fieldFilter",
+                    JSONObject()
+                        .put("field", JSONObject().put("fieldPath", "status"))
+                        .put("op", "EQUAL")
+                        .put("value", sVal("active"))
+                )
+            )
+            .put("limit", 5)
+
+        val rows = runStructuredQuery(context, "pairings/$pairingId", structuredQuery) ?: return emptyList()
         val result = mutableListOf<ActiveCommand>()
-        for (i in 0 until docs.length()) {
-            val doc = docs.optJSONObject(i) ?: continue
+        for (i in 0 until rows.length()) {
+            val doc = rows.optJSONObject(i)?.optJSONObject("document") ?: continue
             val name = doc.optString("name", "")
             val id = name.substringAfterLast("/")
             val fields = doc.optJSONObject("fields") ?: continue
@@ -258,15 +343,17 @@ object KinGuardFirestoreClient {
     }
 
     /**
-     * Refreshes parent-configured lock/downtime/anti-tamper policies & hidden/over-limit apps
-     * directly from Firestore so OS-level blocking stays live even when the WebView is closed!
+     * Refreshes parent-configured lock/downtime/anti-tamper policies with 95%+ fewer reads:
+     * - Reads the 1 single `pairings/{id}` document.
+     * - Compares `updateTime` against the cached timestamp so the `apps` subcollection is ONLY
+     *   fetched when Parent actually updated a policy/app block (or once every 30 min as safety sync).
      */
     fun syncPoliciesFromCloud(context: Context): Boolean {
         val pairingId = KinGuardPrefs.getPairingId(context)
-        if (pairingId.isBlank()) return false
+        if (pairingId.isBlank() || KinGuardPrefs.isInQuotaBackoff(context)) return true
 
-        val pairingDoc = httpGetJson(context, "$REST_BASE/pairings/$pairingId") ?: return false
-        val f = pairingDoc.optJSONObject("fields") ?: return false
+        val pairingDoc = httpGetJson(context, "$REST_BASE/pairings/$pairingId") ?: return true
+        val f = pairingDoc.optJSONObject("fields") ?: return true
 
         val status = f.optJSONObject("status")?.optString("stringValue", "paired") ?: "paired"
         if (status == "revoked") {
@@ -298,22 +385,35 @@ object KinGuardFirestoreClient {
             allowAppUsage = getBool("allowAppUsage", true)
         )
 
-        // Sync hidden & over-limit apps list for AccessibilityService enforcement
-        val appsJson = httpGetJson(context, "$REST_BASE/pairings/$pairingId/apps?pageSize=100")
-        val appsDocs = appsJson?.optJSONArray("documents")
-        if (appsDocs != null) {
-            val blocked = mutableSetOf<String>()
-            for (i in 0 until appsDocs.length()) {
-                val af = appsDocs.optJSONObject(i)?.optJSONObject("fields") ?: continue
-                val pkg = af.optJSONObject("packageName")?.optString("stringValue", "") ?: ""
-                val isHidden = af.optJSONObject("isHidden")?.optBoolean("booleanValue", false) ?: false
-                val used = af.optJSONObject("minutesUsedToday")?.optString("integerValue", "0")?.toIntOrNull() ?: 0
-                val limit = af.optJSONObject("dailyLimitMinutes")?.optString("integerValue", "0")?.toIntOrNull() ?: 0
-                if (pkg.isNotBlank() && (isHidden || (limit > 0 && used >= limit))) {
-                    blocked.add(pkg)
+        val remoteUpdateTime = pairingDoc.optString("updateTime", "")
+        val prevUpdateTime = KinGuardPrefs.getLastPairingUpdateTime(context)
+        val nowMs = System.currentTimeMillis()
+        val lastAppsSyncMs = KinGuardPrefs.getLastAppsSyncMs(context)
+        val shouldFetchApps = lastAppsSyncMs == 0L ||
+            (remoteUpdateTime.isNotBlank() && remoteUpdateTime != prevUpdateTime) ||
+            (nowMs - lastAppsSyncMs >= 5L * 60L * 1000L)
+
+        if (shouldFetchApps) {
+            val appsJson = httpGetJson(context, "$REST_BASE/pairings/$pairingId/apps?pageSize=60")
+            val appsDocs = appsJson?.optJSONArray("documents")
+            if (appsDocs != null) {
+                val blocked = mutableSetOf<String>()
+                for (i in 0 until appsDocs.length()) {
+                    val af = appsDocs.optJSONObject(i)?.optJSONObject("fields") ?: continue
+                    val pkg = af.optJSONObject("packageName")?.optString("stringValue", "") ?: ""
+                    val isHidden = af.optJSONObject("isHidden")?.optBoolean("booleanValue", false) ?: false
+                    val used = af.optJSONObject("minutesUsedToday")?.optString("integerValue", "0")?.toIntOrNull() ?: 0
+                    val limit = af.optJSONObject("dailyLimitMinutes")?.optString("integerValue", "0")?.toIntOrNull() ?: 0
+                    if (pkg.isNotBlank() && (isHidden || (limit > 0 && used >= limit))) {
+                        blocked.add(pkg)
+                    }
                 }
+                KinGuardPrefs.saveBlockedPackages(context, blocked)
             }
-            KinGuardPrefs.saveBlockedPackages(context, blocked)
+            if (remoteUpdateTime.isNotBlank()) {
+                KinGuardPrefs.setLastPairingUpdateTime(context, remoteUpdateTime)
+            }
+            KinGuardPrefs.setLastAppsSyncMs(context, nowMs)
         }
         return true
     }

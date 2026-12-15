@@ -61,6 +61,7 @@ export interface KinGuardNativeBridge {
   isNativeAndroid?: () => boolean;
   startNativeGoogleSignIn?: (authBridgeUrl: string) => boolean;
   consumePendingAuthJson?: () => string;
+  consumePendingAutoStreamWake?: () => boolean;
   syncAuthSession?: (payloadJson: string) => boolean;
   clearAuthSession?: () => boolean;
   enforceOsLock?: (lockedUntilMs: number, hiddenPackagesJson: string) => boolean | Promise<boolean>;
@@ -123,6 +124,17 @@ export function consumePendingNativeAuth(): { idToken: string; accessToken: stri
     return { idToken, accessToken };
   } catch {
     return null;
+  }
+}
+
+export function consumePendingAutoStreamWake(): boolean {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.consumePendingAutoStreamWake) {
+    return false;
+  }
+  try {
+    return Boolean(window.KinGuardNative.consumePendingAutoStreamWake());
+  } catch {
+    return false;
   }
 }
 

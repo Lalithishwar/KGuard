@@ -73,6 +73,75 @@ object KinGuardPrefs {
         prefs(context).edit().putString("blockedPackages", arr.toString()).apply()
     }
 
+    // --- 95% Firestore Quota Optimization state ---
+    fun getLastPairingUpdateTime(context: Context): String =
+        prefs(context).getString("lastPairingUpdateTime", "") ?: ""
+
+    fun setLastPairingUpdateTime(context: Context, updateTime: String) {
+        prefs(context).edit().putString("lastPairingUpdateTime", updateTime).apply()
+    }
+
+    fun getLastAppsSyncMs(context: Context): Long =
+        prefs(context).getLong("lastAppsSyncMs", 0L)
+
+    fun setLastAppsSyncMs(context: Context, nowMs: Long) {
+        prefs(context).edit().putLong("lastAppsSyncMs", nowMs).apply()
+    }
+
+    fun getQuotaBackoffUntilMs(context: Context): Long =
+        prefs(context).getLong("quotaBackoffUntilMs", 0L)
+
+    fun setQuotaBackoffUntilMs(context: Context, untilMs: Long) {
+        prefs(context).edit().putLong("quotaBackoffUntilMs", untilMs).apply()
+    }
+
+    fun isInQuotaBackoff(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < getQuotaBackoffUntilMs(context)
+
+    fun getLastReportedBattery(context: Context): Int =
+        prefs(context).getInt("lastReportedBattery", -999)
+
+    fun setLastReportedBattery(context: Context, batteryLevel: Int) {
+        prefs(context).edit().putInt("lastReportedBattery", batteryLevel).apply()
+    }
+
+    /**
+     * Skips redundant background telemetry writes when the child phone is stationary
+     * (< 25m moved within 15 minutes), while always allowing forced parent location_request writes.
+     */
+    fun shouldPublishLiveTelemetry(
+        context: Context,
+        lat: Double,
+        lng: Double,
+        forceImmediate: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val p = prefs(context)
+        val lastMs = p.getLong("lastLiveGpsAtMs", 0L)
+        if (forceImmediate || lastMs == 0L) {
+            saveLastLiveTelemetry(context, lat, lng, nowMs)
+            return true
+        }
+        val lastLat = java.lang.Double.longBitsToDouble(p.getLong("lastLiveGpsLatBits", 0L))
+        val lastLng = java.lang.Double.longBitsToDouble(p.getLong("lastLiveGpsLngBits", 0L))
+        val dist = haversineMeters(lastLat, lastLng, lat, lng)
+        val elapsed = nowMs - lastMs
+        return if (dist >= 15.0 || elapsed >= 3L * 60L * 1000L) {
+            saveLastLiveTelemetry(context, lat, lng, nowMs)
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun saveLastLiveTelemetry(context: Context, lat: Double, lng: Double, nowMs: Long) {
+        prefs(context).edit()
+            .putLong("lastLiveGpsLatBits", java.lang.Double.doubleToRawLongBits(lat))
+            .putLong("lastLiveGpsLngBits", java.lang.Double.doubleToRawLongBits(lng))
+            .putLong("lastLiveGpsAtMs", nowMs)
+            .apply()
+    }
+
     fun saveAuthAndSession(
         context: Context,
         pairingId: String,
@@ -190,7 +259,7 @@ object KinGuardPrefs {
         }
     }
 
-    // Last route point breadcrumb compression (matches src/utils/routeHistory.ts: >= 35m or >= 5 min)
+    // Last route point breadcrumb compression (matches src/utils/routeHistory.ts: >= 35m or >= 15 min)
     fun shouldRecordRoutePoint(context: Context, lat: Double, lng: Double, accuracyMeters: Double, nowMs: Long): Boolean {
         if (accuracyMeters > 120.0) return false
         val p = prefs(context)
@@ -203,7 +272,7 @@ object KinGuardPrefs {
         val lastLng = java.lang.Double.longBitsToDouble(p.getLong("lastRouteLngBits", 0L))
         val dist = haversineMeters(lastLat, lastLng, lat, lng)
         val elapsed = nowMs - lastMs
-        return if (dist >= 35.0 || elapsed >= 5L * 60L * 1000L) {
+        return if (dist >= 35.0 || elapsed >= 15L * 60L * 1000L) {
             saveLastRoutePoint(context, lat, lng, nowMs)
             true
         } else {

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Mic, Monitor, Radio, ShieldCheck, Square, X } from 'lucide-react';
-import type { LiveStreamSession, SyncMode } from '../types';
+import type { CameraFacing, LiveStreamSession, SyncMode } from '../types';
 import {
+  acquireCameraVideoTrack,
   acquireChildMediaStream,
   createPeerConnection,
   isWebRtcSupported,
@@ -10,6 +11,7 @@ import {
   stopMediaStream,
 } from '../lib/webrtcStream';
 import { endLiveStream, updateLiveStreamSignaling } from '../lib/syncService';
+import { consumePendingAutoStreamWake } from '../lib/nativeAndroidBridge';
 
 interface ChildLiveStreamBannerProps {
   syncMode: SyncMode;
@@ -17,6 +19,10 @@ interface ChildLiveStreamBannerProps {
   parentLabel: string;
   activeStream: LiveStreamSession | null;
   onStatusToast: (msg: string) => void;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
@@ -36,8 +42,12 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
   const addedParentIceRef = useRef<Set<string>>(new Set());
   const localIceRef = useRef<string[]>([]);
   const autoAttemptedKeyRef = useRef<string>('');
+  const activeCameraFacingRef = useRef<CameraFacing | ''>('');
+  const isSwitchingCameraRef = useRef<boolean>(false);
+  const startingRef = useRef<boolean>(false);
 
   const cleanup = useCallback(() => {
+    isSwitchingCameraRef.current = false;
     stopMediaStream(streamRef.current);
     streamRef.current = null;
     if (pcRef.current) {
@@ -59,8 +69,22 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
     return () => cleanup();
   }, [cleanup]);
 
+  const attachTrackEndGuard = useCallback(
+    (track: MediaStreamTrack) => {
+      track.onended = () => {
+        // Never kill the live session when WE intentionally stop the old track during Rear <-> Front switch!
+        if (isSwitchingCameraRef.current) return;
+        cleanup();
+        endLiveStream(syncMode, pairingId).catch(() => {});
+      };
+    },
+    [cleanup, pairingId, syncMode]
+  );
+
   const startLiveStream = useCallback(
     async (streamReq: LiveStreamSession, isAutoConnect: boolean) => {
+      if (startingRef.current) return;
+      startingRef.current = true;
       setStarting(true);
       setErrorMsg(null);
       try {
@@ -68,16 +92,29 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
           throw new Error('WebRTC live streaming is not supported in this browser.');
         }
 
-        const media = await acquireChildMediaStream(streamReq.mode, streamReq.cameraFacing);
-        streamRef.current = media;
+        // Retry up to 3x on auto-connect because Samsung Camera2/Audio HAL takes ~600ms after lock-screen wake
+        let media: MediaStream | null = null;
+        let lastErr: unknown = null;
+        const maxAttempts = isAutoConnect && streamReq.mode !== 'screen' ? 3 : 1;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            media = await acquireChildMediaStream(streamReq.mode, streamReq.cameraFacing);
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < maxAttempts) {
+              await delay(850);
+            }
+          }
+        }
+        if (!media) {
+          throw lastErr instanceof Error ? lastErr : new Error('Unable to open camera or mic.');
+        }
 
-        // Automatically stop stream if user clicks OS/browser "Stop sharing" button
-        media.getTracks().forEach((track) => {
-          track.onended = () => {
-            cleanup();
-            endLiveStream(syncMode, pairingId).catch(() => {});
-          };
-        });
+        streamRef.current = media;
+        activeCameraFacingRef.current = streamReq.cameraFacing;
+
+        media.getTracks().forEach((track) => attachTrackEndGuard(track));
 
         const pc = createPeerConnection();
         pcRef.current = pc;
@@ -116,39 +153,97 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
         const rawMsg = err instanceof Error ? err.message : 'Unable to start live stream.';
         setErrorMsg(
           isAutoConnect
-            ? `One-time camera/mic permission needed on this device (${rawMsg}). Tap "Start Live" to allow once.`
+            ? `Camera/mic temporarily busy or permission needed (${rawMsg}). Tap "Start Live" to retry.`
             : rawMsg
         );
       } finally {
+        startingRef.current = false;
         setStarting(false);
       }
     },
-    [cleanup, onStatusToast, pairingId, parentLabel, syncMode]
+    [attachTrackEndGuard, cleanup, onStatusToast, pairingId, parentLabel, syncMode]
+  );
+
+  /**
+   * Seamless Rear <-> Front lens switch using RTCRtpSender.replaceTrack()!
+   * Releases the old Camera2 lens for 250ms so Samsung Galaxy hardware never throws NotReadableError,
+   * then swaps the video track live without dropping the WebRTC connection.
+   */
+  const switchCameraLensLive = useCallback(
+    async (targetFacing: CameraFacing) => {
+      const pc = pcRef.current;
+      const stream = streamRef.current;
+      if (!pc || !stream || isSwitchingCameraRef.current) return;
+
+      isSwitchingCameraRef.current = true;
+      activeCameraFacingRef.current = targetFacing;
+
+      try {
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        const oldVideoTracks = stream.getVideoTracks();
+        for (const t of oldVideoTracks) {
+          t.onended = null;
+          t.stop();
+          stream.removeTrack(t);
+        }
+
+        // Give Android Camera2 HAL 250ms to release hardware before opening opposite lens
+        await delay(260);
+
+        const newVideoTrack = await acquireCameraVideoTrack(targetFacing);
+        attachTrackEndGuard(newVideoTrack);
+        stream.addTrack(newVideoTrack);
+
+        if (videoSender) {
+          await videoSender.replaceTrack(newVideoTrack);
+          onStatusToast(
+            `Switched live lens to ${targetFacing === 'environment' ? 'Rear' : 'Front'} camera.`
+          );
+          return;
+        }
+      } catch {
+        // Fallback cleanly to full stream restart with the new facing
+      } finally {
+        isSwitchingCameraRef.current = false;
+      }
+
+      const latest = activeStreamRef.current;
+      if (latest && latest.mode === 'camera') {
+        cleanup();
+        void startLiveStream({ ...latest, cameraFacing: targetFacing }, true);
+      }
+    },
+    [attachTrackEndGuard, cleanup, onStatusToast, startLiveStream]
   );
 
   const activeStreamRef = useRef<LiveStreamSession | null>(activeStream);
   activeStreamRef.current = activeStream;
-  const activeCameraFacingRef = useRef<string>('');
 
-  // Re-trigger immediate auto-connect whenever KinGuardForegroundService wakes MainActivity
+  // Consume cold-start native wake flag AND listen for warm native lock-screen wake events
   useEffect(() => {
-    const onNativeWake = () => {
+    const triggerAutoWake = () => {
       const current = activeStreamRef.current;
       if (
         current &&
-        current.status === 'requested' &&
+        (current.status === 'requested' || (current.status === 'connecting' && !current.offerSdp)) &&
         (current.mode === 'camera' || current.mode === 'audio') &&
-        !pcRef.current
+        !pcRef.current &&
+        !startingRef.current
       ) {
-        autoAttemptedKeyRef.current = `${current.updatedAtMs}:${current.mode}:${current.cameraFacing}:wake`;
+        autoAttemptedKeyRef.current = `${current.mode}:${current.requestedByUid}:wake:${Date.now()}`;
         void startLiveStream(current, true);
       }
     };
-    window.addEventListener('kinguard-auto-stream-wake', onNativeWake);
-    return () => window.removeEventListener('kinguard-auto-stream-wake', onNativeWake);
+
+    if (consumePendingAutoStreamWake()) {
+      window.setTimeout(triggerAutoWake, 400);
+    }
+
+    window.addEventListener('kinguard-auto-stream-wake', triggerAutoWake);
+    return () => window.removeEventListener('kinguard-auto-stream-wake', triggerAutoWake);
   }, [startLiveStream]);
 
-  // Tear down if parent stopped the stream, auto-connect camera/audio on one-time setup, or apply Answer SDP & ICE
+  // Tear down if parent stopped, auto-connect camera/audio, switch lens live, or apply Answer SDP & ICE
   useEffect(() => {
     if (!activeStream || activeStream.status === 'ended' || activeStream.status === 'idle') {
       autoAttemptedKeyRef.current = '';
@@ -158,31 +253,31 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
     }
 
     // Auto-connect Remote Camera & One-Way Audio immediately once one-time Android/browser permission is granted!
-    // (Screen Mirror still requires a 1-tap OS consent dialog per Android MediaProjection / getDisplayMedia security.)
-    const attemptKey = `${activeStream.updatedAtMs}:${activeStream.mode}:${activeStream.cameraFacing}`;
-    if (
-      activeStream.status === 'requested' &&
+    const needsStart =
+      (activeStream.status === 'requested' ||
+        (activeStream.status === 'connecting' && !activeStream.offerSdp)) &&
       (activeStream.mode === 'camera' || activeStream.mode === 'audio') &&
       !pcRef.current &&
-      autoAttemptedKeyRef.current !== attemptKey
-    ) {
+      !startingRef.current;
+
+    const attemptKey = `${activeStream.updatedAtMs}:${activeStream.mode}:${activeStream.cameraFacing}`;
+    if (needsStart && autoAttemptedKeyRef.current !== attemptKey) {
       autoAttemptedKeyRef.current = attemptKey;
       activeCameraFacingRef.current = activeStream.cameraFacing;
       void startLiveStream(activeStream, true);
       return;
     }
 
-    // If parent flipped Rear <-> Front camera while live, seamlessly reconnect with the new lens
+    // Live Rear <-> Front lens switch (works during BOTH 'connecting' AND 'live'!)
     if (
       activeStream.mode === 'camera' &&
-      activeStream.status === 'live' &&
+      (activeStream.status === 'live' || activeStream.status === 'connecting') &&
       pcRef.current &&
+      !isSwitchingCameraRef.current &&
       activeCameraFacingRef.current &&
       activeCameraFacingRef.current !== activeStream.cameraFacing
     ) {
-      activeCameraFacingRef.current = activeStream.cameraFacing;
-      cleanup();
-      void startLiveStream(activeStream, true);
+      void switchCameraLensLive(activeStream.cameraFacing);
       return;
     }
 
@@ -216,7 +311,7 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
     };
 
     void applyRemote();
-  }, [activeStream, cleanup, pairingId, startLiveStream, syncMode]);
+  }, [activeStream, cleanup, pairingId, startLiveStream, switchCameraLensLive, syncMode]);
 
   if (!activeStream || activeStream.status === 'idle' || activeStream.status === 'ended') {
     return null;
