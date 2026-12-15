@@ -255,22 +255,30 @@ function KinGuardApp() {
         setRevokedNotice(null);
         const currentRole = roleRef.current;
         if (currentRole === 'parent') {
-          const existing = await loadActivePairingsForRole('cloud', 'parent').catch(() => []);
-          const pairedList = existing.filter((s) => s.status === 'paired');
-          if (pairedList[0]) {
-            setActivePairingId(pairedList[0].id);
-            setCredentials(null);
-            setIsAddingChild(false);
-            writePermanentSession({ role: 'parent', pairingId: pairedList[0].id, mode: 'cloud' });
-          } else {
-            const created = await createPairingSession('cloud', parentLabelRef.current);
-            setCredentials({
-              code: created.code,
-              password: created.password,
-              pairingId: created.pairingId,
-              codeHint: created.session.codeHint,
-            });
-            setActivePairingId(created.pairingId);
+          setPairingBusy(true);
+          setPairingError(null);
+          try {
+            const existing = await loadActivePairingsForRole('cloud', 'parent').catch(() => []);
+            const pairedList = existing.filter((s) => s.status === 'paired');
+            if (pairedList[0]) {
+              setActivePairingId(pairedList[0].id);
+              setCredentials(null);
+              setIsAddingChild(false);
+              writePermanentSession({ role: 'parent', pairingId: pairedList[0].id, mode: 'cloud' });
+            } else {
+              const created = await createPairingSession('cloud', parentLabelRef.current);
+              setCredentials({
+                code: created.code,
+                password: created.password,
+                pairingId: created.pairingId,
+                codeHint: created.session.codeHint,
+              });
+              setActivePairingId(created.pairingId);
+            }
+          } catch (pairErr) {
+            setPairingError(getFriendlySyncError(pairErr));
+          } finally {
+            setPairingBusy(false);
           }
         } else if (currentRole === 'child') {
           const existing = await loadActivePairingsForRole('cloud', 'child').catch(() => []);
@@ -298,10 +306,13 @@ function KinGuardApp() {
     const onNativeAuth = () => {
       void processPendingAuth();
     };
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void processPendingAuth();
-      }
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      void processPendingAuth();
+      // If user pressed Back from the Custom Tab without signing in, release loading spinner
+      window.setTimeout(() => {
+        if (!inFlight) setAuthLoading(false);
+      }, 650);
     };
     const onNativeAuthCancelled = () => {
       setAuthLoading(false);
@@ -309,13 +320,13 @@ function KinGuardApp() {
     };
     window.addEventListener('kinguard-native-auth', onNativeAuth);
     window.addEventListener('kinguard-native-auth-cancelled', onNativeAuthCancelled);
-    window.addEventListener('focus', onNativeAuth);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
       window.removeEventListener('kinguard-native-auth', onNativeAuth);
       window.removeEventListener('kinguard-native-auth-cancelled', onNativeAuthCancelled);
-      window.removeEventListener('focus', onNativeAuth);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, []);
 

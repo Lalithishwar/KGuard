@@ -6,8 +6,10 @@ import {
   signInWithRedirect,
   type UserCredential,
 } from 'firebase/auth';
-import { CheckCircle2, ExternalLink, LogIn, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, ExternalLink, LogIn, RefreshCw, ShieldCheck } from 'lucide-react';
 import { auth, googleProvider } from '../lib/firebase';
+
+const LAST_APK_AUTH_KEY = 'kinguard_apk_auth_deeplink_v1';
 
 function buildApkDeepLink(idToken: string, accessToken: string): string {
   const params = new URLSearchParams();
@@ -16,10 +18,31 @@ function buildApkDeepLink(idToken: string, accessToken: string): string {
   return `kinguard://auth#${params.toString()}`;
 }
 
+function buildIntentFallbackUrl(idToken: string, accessToken: string): string {
+  const params = new URLSearchParams();
+  if (idToken) params.set('id_token', idToken);
+  if (accessToken) params.set('access_token', accessToken);
+  return `intent://auth?${params.toString()}#Intent;scheme=kinguard;package=org.kinguard.familysafety;end`;
+}
+
 export const ApkAuthBridgeScreen: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [returnDeepLink, setReturnDeepLink] = useState<string | null>(null);
+  const [returnDeepLink, setReturnDeepLink] = useState<string | null>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(LAST_APK_AUTH_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { deepLink?: string; savedAtMs?: number };
+      // Only reuse a fresh token from the last 5 minutes in the same Custom Tab session
+      if (parsed.deepLink && parsed.savedAtMs && Date.now() - parsed.savedAtMs < 5 * 60 * 1000) {
+        return parsed.deepLink;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [intentFallbackLink, setIntentFallbackLink] = useState<string | null>(null);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
 
   const finalizeAndReturnToApk = useCallback((result: UserCredential) => {
@@ -27,14 +50,26 @@ export const ApkAuthBridgeScreen: React.FC = () => {
     const idToken = cred?.idToken ?? '';
     const accessToken = cred?.accessToken ?? '';
     if (!idToken && !accessToken) {
-      setError('Google sign-in succeeded, but no OAuth token was returned. Please tap Continue again.');
+      setError('Google sign-in completed, but no login token was returned. Please tap Sign in with Google again.');
       return;
     }
     const deepLink = buildApkDeepLink(idToken, accessToken);
+    const intentLink = buildIntentFallbackUrl(idToken, accessToken);
     setSignedInEmail(result.user.email ?? 'Google Account');
     setReturnDeepLink(deepLink);
-    // Immediately jump back into KinGuard.apk via Android deep link
-    window.location.href = deepLink;
+    setIntentFallbackLink(intentLink);
+    try {
+      window.sessionStorage.setItem(
+        LAST_APK_AUTH_KEY,
+        JSON.stringify({ deepLink, savedAtMs: Date.now() })
+      );
+    } catch {
+      // ignore
+    }
+    // Always keep the "Open KinGuard App Now" button visible on screen AND attempt instant auto-return
+    window.setTimeout(() => {
+      window.location.href = deepLink;
+    }, 350);
   }, []);
 
   useEffect(() => {
@@ -63,19 +98,30 @@ export const ApkAuthBridgeScreen: React.FC = () => {
       finalizeAndReturnToApk(result);
     } catch (err) {
       const code = (err as { code?: string })?.code ?? '';
-      if (
-        code === 'auth/popup-blocked' ||
-        code === 'auth/operation-not-supported-in-this-environment'
-      ) {
+      if (code === 'auth/operation-not-supported-in-this-environment') {
         await signInWithRedirect(auth, googleProvider);
         return;
       }
-      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        setError(err instanceof Error ? err.message : 'Unable to complete Google Sign-In.');
+      if (code === 'auth/popup-blocked') {
+        setError('Your browser blocked the Google popup. Please tap the button once more to allow Google Sign-In.');
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setError(err instanceof Error ? err.message : 'Unable to complete Google Sign-In. Please try again.');
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSwitchAccount = () => {
+    try {
+      window.sessionStorage.removeItem(LAST_APK_AUTH_KEY);
+    } catch {
+      // ignore
+    }
+    setReturnDeepLink(null);
+    setIntentFallbackLink(null);
+    setSignedInEmail(null);
+    void handleContinueWithGoogle();
   };
 
   return (
@@ -87,15 +133,15 @@ export const ApkAuthBridgeScreen: React.FC = () => {
 
         <div className="space-y-2">
           <div className="text-xs font-semibold uppercase tracking-wider text-[#0D6E6E]">
-            KinGuard Android APK Sign-In
+            KinGuard Verified Sign-In
           </div>
           <h1 className="text-xl font-bold text-[#111827]">
-            {returnDeepLink ? 'Signed In — Returning to KinGuard' : 'Connect Your Google Account'}
+            {returnDeepLink ? 'Login Successful — Go Back to KinGuard' : 'Single Sign-In for KinGuard APK'}
           </h1>
           <p className="text-sm text-[#4B5563] leading-relaxed">
             {returnDeepLink
-              ? `Authenticated as ${signedInEmail}. If Android did not switch back automatically, tap the button below to open KinGuard.`
-              : 'Sign in with Google here in Chrome to securely connect your KinGuard Android APK to Firebase Cloud Sync.'}
+              ? `Signed in as ${signedInEmail ?? 'your Google Account'}. Tap the button below to return to KinGuard APK — you will already be logged in.`
+              : 'Tap once below to sign in with Google on KinGuard’s verified Firebase domain. Once done, you will return directly to KinGuard APK already signed in.'}
           </p>
         </div>
 
@@ -114,23 +160,42 @@ export const ApkAuthBridgeScreen: React.FC = () => {
               <CheckCircle2 className="w-4 h-4" />
               <span>Google Account Verified</span>
             </div>
+
             <a
               href={returnDeepLink}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#0D6E6E] text-white text-sm font-semibold hover:bg-[#0B5A5A] inline-flex items-center justify-center gap-2 transition-colors"
+              className="w-full min-h-[50px] px-5 py-3 rounded-xl bg-[#0D6E6E] text-white text-sm font-bold hover:bg-[#0B5A5A] inline-flex items-center justify-center gap-2 transition-colors shadow-sm"
             >
               <ExternalLink className="w-4 h-4" />
-              Open KinGuard App Now
+              Go Back to KinGuard App
             </a>
+
+            {intentFallbackLink && (
+              <a
+                href={intentFallbackLink}
+                className="w-full min-h-[42px] px-4 py-2 rounded-xl border border-[#D1D5DB] bg-white text-xs font-semibold text-[#374151] hover:bg-[#F3F4F6] inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                Alternative Android App Return Link
+              </a>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSwitchAccount}
+              className="w-full min-h-[38px] px-4 py-2 text-xs font-medium text-[#6B7280] hover:text-[#111827] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Use a different Google account
+            </button>
           </div>
         ) : (
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleContinueWithGoogle()}
-            className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#0D6E6E] text-white text-sm font-semibold hover:bg-[#0B5A5A] disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            className="w-full min-h-[50px] px-5 py-3 rounded-xl bg-[#0D6E6E] text-white text-sm font-bold hover:bg-[#0B5A5A] disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             <LogIn className="w-4 h-4" />
-            {busy ? 'Opening Google Sign-In…' : 'Continue with Google Account'}
+            {busy ? 'Opening Google Sign-In…' : 'Sign in with Google'}
           </button>
         )}
       </div>

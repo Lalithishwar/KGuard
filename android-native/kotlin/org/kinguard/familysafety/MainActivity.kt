@@ -16,9 +16,6 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.BridgeWebChromeClient
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
-import com.google.android.gms.common.api.ApiException
 import org.json.JSONObject
 import java.net.URLDecoder
 
@@ -26,10 +23,9 @@ import java.net.URLDecoder
  * KinGuard Native Android MainActivity:
  * - Hosts the KinGuard React SPA inside Capacitor's BridgeActivity WebView.
  * - Exposes `window.KinGuardNative` via KinGuardNativeBridge.
- * - Native In-App Google Sign-In FIRST (`GoogleSignInClient` native Android account sheet —
- *   zero external browser!). If SHA-1 is not yet added to Firebase Console (`DEVELOPER_ERROR`),
- *   smoothly falls back to an In-App Chrome Custom Tab (`CustomTabsIntent`) and handles
- *   `kinguard://auth#...` safely without ever crashing.
+ * - Single-step verified-domain Google Sign-In via In-App Chrome Custom Tab
+ *   (`https://kingrd.ai.studio/?apkAuth=1`), handling `kinguard://auth#...` safely
+ *   so the user signs in ONCE and returns directly to the signed-in APK.
  * - Auto-grants WebView Camera, Microphone, and Geolocation requests ONCE Android runtime
  *   permissions have been approved during one-time family setup (AirDroid-style zero re-prompt).
  * - Wakes cleanly over locked screens when Parent triggers Remote Camera or One-Way Audio.
@@ -39,12 +35,7 @@ class MainActivity : BridgeActivity() {
     companion object {
         private const val TAG = "KinGuardMain"
         private const val REQ_RUNTIME_PERMS = 4091
-        private const val REQ_GOOGLE_SIGN_IN = 4092
         const val EXTRA_AUTO_STREAM = "kinguard_auto_stream"
-
-        // Matches firebase-applet-config.json oAuthClientId for project arched-ruler-tw1rw
-        private const val FIREBASE_WEB_CLIENT_ID =
-            "970399124811-t05b6jueinr81oatba6jliiehb8v65v1.apps.googleusercontent.com"
 
         @Volatile
         var pendingAuthPayloadJson: String? = null
@@ -142,31 +133,13 @@ class MainActivity : BridgeActivity() {
     }
 
     /**
-     * Launches 100% Native In-App Google Account Picker first (Play Services GoogleSignInClient).
-     * Automatically falls back to an In-App Chrome Custom Tab only if SHA-1 is not yet added to Firebase.
+     * Opens the verified Firebase Auth domain (`https://kingrd.ai.studio/?apkAuth=1`) directly
+     * inside an In-App Chrome Custom Tab so the user signs in ONCE (never twice!) and immediately
+     * sees the "Open KinGuard App Now" button returning signed credentials via `kinguard://auth#...`.
      */
     fun launchNativeGoogleSignIn(authBridgeUrl: String) {
         pendingAuthBridgeUrl = authBridgeUrl.trim().ifBlank { "https://kingrd.ai.studio/?apkAuth=1" }
-        try {
-            val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestIdToken(FIREBASE_WEB_CLIENT_ID)
-                .requestEmail()
-                .build()
-            val client = GoogleSignIn.getClient(this, gso)
-            // Sign out cached Play Services selection briefly so user can pick any Gmail account cleanly
-            client.signOut().addOnCompleteListener {
-                try {
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(client.signInIntent, REQ_GOOGLE_SIGN_IN)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Native GoogleSignIn launch fallback: ${e.message}")
-                    openInAppAuthCustomTab(pendingAuthBridgeUrl)
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "GoogleSignIn init fallback: ${e.message}")
-            openInAppAuthCustomTab(pendingAuthBridgeUrl)
-        }
+        openInAppAuthCustomTab(pendingAuthBridgeUrl)
     }
 
     private fun openInAppAuthCustomTab(targetUrl: String) {
@@ -195,34 +168,6 @@ class MainActivity : BridgeActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == REQ_GOOGLE_SIGN_IN) {
-            try {
-                val task = GoogleSignIn.getSignedInAccountFromIntent(data)
-                val account = task.getResult(ApiException::class.java)
-                val idToken = account?.idToken?.trim() ?: ""
-                if (idToken.isNotBlank()) {
-                    deliverAuthCredentials(idToken = idToken, accessToken = "")
-                } else {
-                    Log.w(TAG, "GoogleSignIn returned blank idToken; falling back to In-App Custom Tab")
-                    openInAppAuthCustomTab(pendingAuthBridgeUrl)
-                }
-            } catch (e: ApiException) {
-                val code = e.statusCode
-                Log.w(TAG, "GoogleSignIn ApiException statusCode=$code")
-                if (code == 12501 || code == 16) {
-                    // User pressed Back / cancelled Google account sheet
-                    notifyJsAuthCancelled()
-                } else {
-                    // Status 10 (DEVELOPER_ERROR: SHA-1 not yet registered in Firebase) or 12500:
-                    // Seamlessly open In-App Chrome Custom Tab so sign-in STILL succeeds immediately!
-                    openInAppAuthCustomTab(pendingAuthBridgeUrl)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "GoogleSignIn unexpected error: ${e.message}")
-                openInAppAuthCustomTab(pendingAuthBridgeUrl)
-            }
-            return
-        }
         try {
             super.onActivityResult(requestCode, resultCode, data)
         } catch (e: Exception) {

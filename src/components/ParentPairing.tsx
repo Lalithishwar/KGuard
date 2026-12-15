@@ -21,6 +21,9 @@ import type { GeneratedCredentials, SyncMode } from '../types';
 import { formatCodeDisplay, formatPasswordDisplay } from '../utils/pairing';
 import { buildPairingQrPayload } from '../utils/qrPairing';
 import { normalizeGuardianPin } from '../utils/appControls';
+import { isNativeAndroidApk } from '../lib/nativeAndroidBridge';
+
+const PUBLIC_WEB_ORIGIN = 'https://kingrd.ai.studio';
 
 interface ParentPairingProps {
   syncMode: SyncMode;
@@ -68,12 +71,13 @@ export const ParentPairing: React.FC<ParentPairingProps> = ({
 
   const qrPayload = useMemo(() => {
     if (!credentials || typeof window === 'undefined') return '';
-    return buildPairingQrPayload(
-      window.location.origin,
-      credentials.code,
-      credentials.password,
-      syncMode
-    );
+    const origin =
+      isNativeAndroidApk() || window.location.hostname === 'localhost'
+        ? syncMode === 'cloud'
+          ? PUBLIC_WEB_ORIGIN
+          : window.location.origin
+        : window.location.origin;
+    return buildPairingQrPayload(origin, credentials.code, credentials.password, syncMode);
   }, [credentials, syncMode]);
 
   useEffect(() => {

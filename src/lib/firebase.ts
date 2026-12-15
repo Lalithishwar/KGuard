@@ -22,6 +22,7 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  persistentSingleTabManager,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -29,12 +30,18 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 function createPersistentDb(): Firestore {
+  const inAndroidApk = isNativeAndroidApk();
   try {
     return initializeFirestore(
       app,
       {
+        ...(inAndroidApk
+          ? { experimentalForceLongPolling: true }
+          : { experimentalAutoDetectLongPolling: true }),
         localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
+          tabManager: inAndroidApk
+            ? persistentSingleTabManager({ forceOwnership: true })
+            : persistentMultipleTabManager(),
         }),
       },
       firebaseConfig.firestoreDatabaseId

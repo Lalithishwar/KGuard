@@ -17,6 +17,7 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import type {
   AppCategory,
@@ -167,6 +168,99 @@ function mapPairingDoc(id: string, data: Record<string, unknown>): PairingSessio
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+    promise.then(
+      (val) => {
+        globalThis.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        globalThis.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function createPairingViaRest(
+  pairingId: string,
+  payload: {
+    parentUid: string;
+    parentLabel: string;
+    codeHint: string;
+    tamperLockEnabled: boolean;
+    guardianPinHash: string;
+  }
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in with Google to create a cloud pairing session.');
+  }
+  const idToken = await withTimeout(user.getIdToken(), 5000, 'Auth token fetch');
+  const docBase = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
+  const commitUrl = `https://firestore.googleapis.com/v1/${docBase}:commit`;
+
+  const body = {
+    writes: [
+      {
+        update: {
+          name: `${docBase}/pairings/${pairingId}`,
+          fields: {
+            parentUid: { stringValue: payload.parentUid },
+            parentLabel: { stringValue: payload.parentLabel },
+            childUid: { stringValue: '' },
+            childLabel: { stringValue: '' },
+            codeHint: { stringValue: payload.codeHint },
+            status: { stringValue: 'waiting' },
+            allowLocation: { booleanValue: false },
+            allowContacts: { booleanValue: false },
+            allowRing: { booleanValue: false },
+            allowCheckIn: { booleanValue: false },
+            allowAppUsage: { booleanValue: false },
+            allowMessages: { booleanValue: false },
+            allowFolders: { booleanValue: false },
+            tamperLockEnabled: { booleanValue: payload.tamperLockEnabled },
+            guardianPinHash: { stringValue: payload.guardianPinHash },
+            dailyScreenLimitMinutes: { integerValue: '0' },
+            bedtimeStart: { stringValue: '' },
+            bedtimeEnd: { stringValue: '' },
+            stopRequestAtMs: { integerValue: '0' },
+            batteryLevel: { integerValue: '-1' },
+          },
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+      },
+    ],
+  };
+
+  const controller = new AbortController();
+  const abortTimer = globalThis.setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => resp.statusText);
+      throw new Error(`Cloud pairing write failed (${resp.status}): ${errText.slice(0, 180)}`);
+    }
+  } finally {
+    globalThis.clearTimeout(abortTimer);
+  }
+}
+
 export async function createPairingSession(
   mode: SyncMode,
   parentLabelRaw: string,
@@ -231,33 +325,54 @@ export async function createPairingSession(
 
   const path = `pairings/${pairingId}`;
   try {
-    await setDoc(doc(db, 'pairings', pairingId), {
-      parentUid: uid,
-      parentLabel,
-      childUid: '',
-      childLabel: '',
-      codeHint,
-      status: 'waiting',
-      allowLocation: false,
-      allowContacts: false,
-      allowRing: false,
-      allowCheckIn: false,
-      allowAppUsage: false,
-      allowMessages: false,
-      allowFolders: false,
-      tamperLockEnabled: hasInitialPin,
-      guardianPinHash,
-      dailyScreenLimitMinutes: 0,
-      bedtimeStart: '',
-      bedtimeEnd: '',
-      stopRequestAtMs: 0,
-      batteryLevel: -1,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    // Race Firestore SDK write against a crisp 3.5s ceiling; if WebChannel stalls on mobile 5G/WebView,
+    // immediately fall back to direct HTTPS Firestore REST :commit so QR & code generate in seconds!
+    await withTimeout(
+      setDoc(doc(db, 'pairings', pairingId), {
+        parentUid: uid,
+        parentLabel,
+        childUid: '',
+        childLabel: '',
+        codeHint,
+        status: 'waiting',
+        allowLocation: false,
+        allowContacts: false,
+        allowRing: false,
+        allowCheckIn: false,
+        allowAppUsage: false,
+        allowMessages: false,
+        allowFolders: false,
+        tamperLockEnabled: hasInitialPin,
+        guardianPinHash,
+        dailyScreenLimitMinutes: 0,
+        bedtimeStart: '',
+        bedtimeEnd: '',
+        stopRequestAtMs: 0,
+        batteryLevel: -1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      3500,
+      'Cloud pairing creation'
+    );
     return { code, password, pairingId, session: { ...baseSession, parentUid: uid } };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+  } catch (sdkError) {
+    const msg = sdkError instanceof Error ? sdkError.message : '';
+    if (msg.includes('timed out') || msg.toLowerCase().includes('offline') || msg.toLowerCase().includes('unavailable')) {
+      try {
+        await createPairingViaRest(pairingId, {
+          parentUid: uid,
+          parentLabel,
+          codeHint,
+          tamperLockEnabled: hasInitialPin,
+          guardianPinHash,
+        });
+        return { code, password, pairingId, session: { ...baseSession, parentUid: uid } };
+      } catch (restError) {
+        handleFirestoreError(restError, OperationType.CREATE, path);
+      }
+    }
+    handleFirestoreError(sdkError, OperationType.CREATE, path);
   }
 }
 
@@ -282,7 +397,9 @@ export async function lookupWaitingPairing(
   const path = `pairings/${pairingId}`;
   try {
     const docRef = doc(db, 'pairings', pairingId);
-    const snap = await getDocFromServer(docRef).catch(() => getDoc(docRef));
+    const snap = await withTimeout(getDocFromServer(docRef), 4500, 'Pairing lookup').catch(() =>
+      withTimeout(getDoc(docRef), 4500, 'Pairing cache lookup')
+    );
     if (!snap.exists()) return null;
     const session = mapPairingDoc(snap.id, snap.data() as Record<string, unknown>);
     if (session.status !== 'waiting') return null;
@@ -1635,12 +1752,16 @@ export async function loadActivePairingsForRole(
   const path = 'pairings';
   try {
     const q = query(collection(db, path), where(field, '==', uid), limit(20));
-    const snap = await getDocs(q);
+    const snap = await withTimeout(getDocs(q), 4000, 'Load active pairings');
     return snap.docs
       .map((d) => mapPairingDoc(d.id, d.data() as Record<string, unknown>))
       .filter((s) => s.status !== 'revoked')
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.includes('timed out')) {
+      return [];
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
