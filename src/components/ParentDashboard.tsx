@@ -159,6 +159,8 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
   const [ringMessage, setRingMessage] = useState('Please call home or check your phone');
   const [ringSending, setRingSending] = useState(false);
   const [ringFeedback, setRingFeedback] = useState<string | null>(null);
+  const [ringCooldownUntilMap, setRingCooldownUntilMap] = useState<Record<string, number>>({});
+  const [ringClockMs, setRingClockMs] = useState<number>(() => Date.now());
   const [locationFetching, setLocationFetching] = useState(false);
 
   const [contactSearch, setContactSearch] = useState('');
@@ -331,13 +333,38 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
     });
   }, [contacts, contactSearch, relationFilter]);
 
+  const activeChildRingCooldownUntil = ringCooldownUntilMap[session.id] ?? 0;
+  const ringCooldownRemainingSec = Math.max(
+    0,
+    Math.ceil((activeChildRingCooldownUntil - ringClockMs) / 1000)
+  );
+
+  useEffect(() => {
+    if (activeChildRingCooldownUntil <= Date.now()) return;
+    setRingClockMs(Date.now());
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setRingClockMs(now);
+      if (now >= activeChildRingCooldownUntil) {
+        window.clearInterval(id);
+      }
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [activeChildRingCooldownUntil]);
+
   const handleRingClick = async () => {
-    if (!session.allowRing) return;
+    if (!session.allowRing || ringSending || Boolean(activeRingSignal) || ringCooldownRemainingSec > 0) {
+      return;
+    }
     setRingSending(true);
     setRingFeedback(null);
     try {
       await onRingChild(ringMessage);
-      const okMsg = `Ring alert sent to ${session.childLabel}.`;
+      // 10s ring duration + 10s mandatory gap = 20s between ring commands
+      const until = Date.now() + 20_000;
+      setRingCooldownUntilMap((prev) => ({ ...prev, [session.id]: until }));
+      setRingClockMs(Date.now());
+      const okMsg = `10-second ring sent to ${session.childLabel}. Next ring unlocks after 10s gap.`;
       setRingFeedback(okMsg);
       showToast(okMsg);
     } catch (err) {
@@ -1339,7 +1366,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
               <div className="space-y-0.5">
                 <h2 className="text-base font-semibold text-[#111827]">Ring Child&rsquo;s Phone</h2>
                 <p className="text-xs text-[#4B5563]">
-                  Plays a loud chime and alert banner on {session.childLabel}.
+                  Plays a 10-second loud ring on {session.childLabel} (10s gap between rings).
                 </p>
               </div>
             </div>
@@ -1366,17 +1393,26 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
 
                 <button
                   type="button"
-                  disabled={ringSending}
+                  data-testid="ring-child-btn"
+                  disabled={ringSending || Boolean(activeRingSignal) || ringCooldownRemainingSec > 0}
                   onClick={() => void handleRingClick()}
                   className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#0D6E6E] text-white text-sm font-semibold hover:bg-[#0B5A5A] disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <BellRing className="w-4 h-4" />
-                  {ringSending ? 'Sending Ring…' : `Ring ${session.childLabel}`}
+                  {ringSending
+                    ? 'Sending 10s Ring…'
+                    : activeRingSignal
+                    ? ringCooldownRemainingSec > 0
+                      ? `Ringing (10s) · Wait ${ringCooldownRemainingSec}s`
+                      : 'Ringing Child (10s)…'
+                    : ringCooldownRemainingSec > 0
+                    ? `Cooldown · Ring again in ${ringCooldownRemainingSec}s`
+                    : `Ring ${session.childLabel}`}
                 </button>
 
                 {activeRingSignal && (
                   <p className="text-xs font-medium text-[#B45309]" role="status">
-                    Phone is ringing now · Waiting for child to tap &ldquo;I&rsquo;m Here&rdquo;.
+                    Phone is ringing for 10 seconds · Tap &ldquo;I&rsquo;m Here&rdquo; on child phone or wait to auto-stop.
                   </p>
                 )}
 

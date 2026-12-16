@@ -65,6 +65,8 @@ class KinGuardForegroundService : Service() {
         const val ACTION_WAKE_SYNC = "org.kinguard.familysafety.ACTION_WAKE_SYNC"
         const val ACTION_FORCE_LOC_SYNC = "org.kinguard.familysafety.ACTION_FORCE_LOC_SYNC"
         const val ACTION_REFRESH_FGS_TYPES = "org.kinguard.familysafety.ACTION_REFRESH_FGS_TYPES"
+        const val RING_DURATION_MS = 10_000L
+        const val RING_GAP_MS = 10_000L
 
         fun start(
             context: Context,
@@ -101,7 +103,12 @@ class KinGuardForegroundService : Service() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var callLogObserver: KinGuardCallLogObserver? = null
     private var alarmPlayer: MediaPlayer? = null
+    @Volatile
     private var activeRingSignalId: String? = null
+    @Volatile
+    private var lastRingEndedAtMs: Long = 0L
+    private val ringHandler = Handler(Looper.getMainLooper())
+    private val stopRingRunnable = Runnable { stopRemoteAlarmAndAck() }
     private val handledStreamSignalIds = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastGpsEnabledState: Boolean = true
     private var lastCallLogSyncMs: Long = 0L
@@ -438,6 +445,7 @@ class KinGuardForegroundService : Service() {
             ensureContinuousLocationUpdates()
 
             val commands = KinGuardFirestoreClient.pollActiveParentCommands(this)
+            val ringCmds = mutableListOf<KinGuardFirestoreClient.ActiveCommand>()
             val locCmdIds = mutableListOf<String>()
             val streamCmdIds = mutableListOf<String>()
             val callSyncIds = mutableListOf<String>()
@@ -446,10 +454,7 @@ class KinGuardForegroundService : Service() {
             for (cmd in commands) {
                 when (cmd.type) {
                     "ring" -> {
-                        if (KinGuardPrefs.isAllowRing(this) && activeRingSignalId != cmd.id) {
-                            activeRingSignalId = cmd.id
-                            triggerLoudRemoteAlarm(cmd.message)
-                        }
+                        ringCmds.add(cmd)
                     }
                     "location_request" -> {
                         locCmdIds.add(cmd.id)
@@ -463,6 +468,25 @@ class KinGuardForegroundService : Service() {
                     "calls_sync_request" -> {
                         callSyncIds.add(cmd.id)
                     }
+                }
+            }
+
+            if (ringCmds.isNotEmpty()) {
+                val newestRing = ringCmds.first()
+                // Always collapse and acknowledge older duplicate ring signals so rings never queue up endlessly
+                for (extra in ringCmds.drop(1)) {
+                    KinGuardFirestoreClient.acknowledgeSignal(this, extra.id)
+                }
+                val nowRingMs = System.currentTimeMillis()
+                val inRingOrGap = activeRingSignalId != null ||
+                    (lastRingEndedAtMs > 0L && nowRingMs - lastRingEndedAtMs < RING_GAP_MS)
+                if (!KinGuardPrefs.isAllowRing(this) || inRingOrGap) {
+                    if (activeRingSignalId != newestRing.id) {
+                        KinGuardFirestoreClient.acknowledgeSignal(this, newestRing.id)
+                    }
+                } else {
+                    activeRingSignalId = newestRing.id
+                    ringHandler.post { triggerLoudRemoteAlarm(newestRing.message) }
                 }
             }
 
@@ -895,12 +919,17 @@ class KinGuardForegroundService : Service() {
 
     private fun triggerLoudRemoteAlarm(message: String) {
         try {
+            ringHandler.removeCallbacks(stopRingRunnable)
             val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (am != null) {
                 val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
             }
 
+            try {
+                alarmPlayer?.stop()
+            } catch (_: Exception) {
+            }
             alarmPlayer?.release()
             val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -933,7 +962,7 @@ class KinGuardForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             val alarmNotif = NotificationCompat.Builder(this, CHANNEL_ALARM)
                 .setContentTitle("🚨 ${KinGuardPrefs.getParentLabel(this)} is Ringing Your Phone!")
-                .setContentText(message.ifBlank { "Please check your phone or call home immediately." })
+                .setContentText(message.ifBlank { "10-second family safety ring · Tap to stop early." })
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -943,12 +972,14 @@ class KinGuardForegroundService : Service() {
                 .build()
             nm?.notify(NOTIF_ID_ALARM, alarmNotif)
 
-            Handler(Looper.getMainLooper()).postDelayed({ stopRemoteAlarmAndAck() }, 90_000L)
+            // Ring for exactly 10 seconds per ring command, then enforce 10s gap before next ring
+            ringHandler.postDelayed(stopRingRunnable, RING_DURATION_MS)
         } catch (_: Exception) {
         }
     }
 
     private fun stopRemoteAlarmAndAck() {
+        ringHandler.removeCallbacks(stopRingRunnable)
         try {
             alarmPlayer?.stop()
             alarmPlayer?.release()
@@ -964,9 +995,10 @@ class KinGuardForegroundService : Service() {
         } catch (_: Exception) {
         }
 
+        lastRingEndedAtMs = System.currentTimeMillis()
         val sigId = activeRingSignalId
         activeRingSignalId = null
-        if (!sigId.isNullOrBlank()) {
+        if (!sigId.isNullOrBlank() && !executor.isShutdown) {
             executor.execute {
                 KinGuardFirestoreClient.acknowledgeSignal(applicationContext, sigId)
             }

@@ -178,6 +178,8 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(bridgeKt.includes('triggerImmediateLocationSync'), 'Native bridge must allow immediate location wake');
     assert.ok(bridgeKt.includes('triggerImmediateStreamCheck'), 'Native bridge must allow immediate stream wake');
 
+    assert.ok(fgsKt.includes('RING_DURATION_MS = 10_000L'), 'FGS ring alarm must last exactly 10 seconds');
+    assert.ok(fgsKt.includes('RING_GAP_MS = 10_000L'), 'FGS ring alarm must enforce 10-second gap between rings');
     // Regression guard: nullable NotificationManager (as? NotificationManager) must use safe calls
     assert.equal(fgsKt.includes('nm.notify('), false, 'Must use nm?.notify(...) on nullable NotificationManager');
     assert.equal(fgsKt.includes('nm.cancel('), false, 'Must use nm?.cancel(...) on nullable NotificationManager');

@@ -487,13 +487,42 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   const rankedApps = useMemo(() => rankAppsByUsage(apps), [apps]);
   const totalScreenMinutes = useMemo(() => getTotalScreenMinutes(apps), [apps]);
 
-  const activeIncomingRing = useMemo(
+  const activeRingSignals = useMemo(
     () =>
       session.allowRing
-        ? signals.find((s) => s.type === 'ring' && s.status === 'active') ?? null
-        : null,
+        ? signals.filter((s) => s.type === 'ring' && s.status === 'active')
+        : [],
     [signals, session.allowRing]
   );
+
+  const activeIncomingRing = activeRingSignals[0] ?? null;
+
+  useEffect(() => {
+    if (activeRingSignals.length > 1) {
+      for (const extra of activeRingSignals.slice(1)) {
+        void onAcknowledgeSignal(extra.id).catch(() => {});
+      }
+    }
+  }, [activeRingSignals, onAcknowledgeSignal]);
+
+  useEffect(() => {
+    if (activeIncomingRing) {
+      const ringId = activeIncomingRing.id;
+      if (!isNativeApk) {
+        ringtonePlayer.start(10_000, () => {
+          void onAcknowledgeSignal(ringId).catch(() => {});
+        });
+      }
+      sendLocalNotification(
+        `KinGuard Ring from ${session.parentLabel}`,
+        activeIncomingRing.message || 'Your parent is ringing your phone.',
+        'kinguard-ring'
+      );
+    } else {
+      ringtonePlayer.stop();
+    }
+    return () => ringtonePlayer.stop();
+  }, [activeIncomingRing, isNativeApk, onAcknowledgeSignal, sendLocalNotification, session.parentLabel]);
 
   const activeLocationRequest = useMemo(
     () =>
@@ -510,20 +539,6 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         : null,
     [signals, session.allowContacts]
   );
-
-  useEffect(() => {
-    if (activeIncomingRing) {
-      ringtonePlayer.start();
-      sendLocalNotification(
-        `KinGuard Ring from ${session.parentLabel}`,
-        activeIncomingRing.message || 'Your parent is ringing your phone.',
-        'kinguard-ring'
-      );
-    } else {
-      ringtonePlayer.stop();
-    }
-    return () => ringtonePlayer.stop();
-  }, [activeIncomingRing, sendLocalNotification, session.parentLabel]);
 
   // Auto-respond immediately when Parent taps "Fetch Instant Location"
   useEffect(() => {

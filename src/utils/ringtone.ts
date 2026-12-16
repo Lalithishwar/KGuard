@@ -5,6 +5,7 @@
 class RingtonePlayer {
   private ctx: AudioContext | null = null;
   private intervalId: number | null = null;
+  private autoStopTimerId: number | null = null;
   private isPlaying = false;
 
   private playChimePulse() {
@@ -38,7 +39,7 @@ class RingtonePlayer {
     }
   }
 
-  public start(): boolean {
+  public start(autoStopMs = 10_000, onAutoStop?: () => void): boolean {
     if (this.isPlaying) return true;
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -54,6 +55,12 @@ class RingtonePlayer {
           this.playChimePulse();
         }
       }, 1400);
+      if (autoStopMs > 0) {
+        this.autoStopTimerId = window.setTimeout(() => {
+          this.stop();
+          onAutoStop?.();
+        }, autoStopMs);
+      }
       return true;
     } catch {
       return false;
@@ -62,6 +69,10 @@ class RingtonePlayer {
 
   public stop(): void {
     this.isPlaying = false;
+    if (this.autoStopTimerId !== null) {
+      window.clearTimeout(this.autoStopTimerId);
+      this.autoStopTimerId = null;
+    }
     if (this.intervalId !== null) {
       window.clearInterval(this.intervalId);
       this.intervalId = null;
