@@ -77,13 +77,18 @@ object KinGuardFirestoreClient {
         relativeDocPath: String,
         fields: JSONObject,
         serverTimestampFields: List<String>,
-        updateMaskFields: List<String>? = null
+        updateMaskFields: List<String>? = null,
+        skipIfExists: Boolean = false
     ): Boolean {
         val token = getValidIdToken(context) ?: return false
         return try {
             val docName = "$DOC_BASE/$relativeDocPath"
             val writeObj = JSONObject()
                 .put("update", JSONObject().put("name", docName).put("fields", fields))
+
+            if (skipIfExists) {
+                writeObj.put("currentDocument", JSONObject().put("exists", false))
+            }
 
             if (updateMaskFields != null) {
                 val maskArr = JSONArray()
@@ -335,11 +340,65 @@ object KinGuardFirestoreClient {
             val senderRole = fields.optJSONObject("senderRole")?.optString("stringValue", "") ?: ""
             val type = fields.optJSONObject("type")?.optString("stringValue", "") ?: ""
             val message = fields.optJSONObject("message")?.optString("stringValue", "") ?: ""
-            if (status == "active" && senderRole == "parent" && (type == "ring" || type == "location_request" || type == "stream_request")) {
+            if (status == "active" && senderRole == "parent" &&
+                (type == "ring" || type == "location_request" || type == "stream_request" || type == "calls_sync_request")
+            ) {
                 result.add(ActiveCommand(id, type, message))
             }
         }
         return result
+    }
+
+    data class ActiveStreamInfo(val mode: String, val status: String, val cameraFacing: String)
+
+    fun getActiveStreamSession(context: Context): ActiveStreamInfo? {
+        val pairingId = KinGuardPrefs.getPairingId(context)
+        if (pairingId.isBlank() || KinGuardPrefs.isInQuotaBackoff(context)) return null
+        val doc = httpGetJson(context, "$REST_BASE/pairings/$pairingId/streams/active") ?: return null
+        val fields = doc.optJSONObject("fields") ?: return null
+        val mode = fields.optJSONObject("mode")?.optString("stringValue", "camera") ?: "camera"
+        val status = fields.optJSONObject("status")?.optString("stringValue", "idle") ?: "idle"
+        val facing = fields.optJSONObject("cameraFacing")?.optString("stringValue", "environment") ?: "environment"
+        return ActiveStreamInfo(mode, status, facing)
+    }
+
+    fun updateLiveStreamStatus(context: Context, status: String): Boolean {
+        val pairingId = KinGuardPrefs.getPairingId(context)
+        if (pairingId.isBlank()) return false
+        val fields = JSONObject().put("status", sVal(status))
+        return commitWrite(
+            context = context,
+            relativeDocPath = "pairings/$pairingId/streams/active",
+            fields = fields,
+            serverTimestampFields = listOf("updatedAt"),
+            updateMaskFields = listOf("status")
+        )
+    }
+
+    fun uploadStreamMediaPacket(
+        context: Context,
+        mediaType: String,
+        mimeType: String,
+        dataBase64: String,
+        cameraFacing: String,
+        sampleRateHz: Int,
+        sequence: Long
+    ): Boolean {
+        val pairingId = KinGuardPrefs.getPairingId(context)
+        if (pairingId.isBlank() || dataBase64.length > 350000) return false
+        val fields = JSONObject()
+            .put("mediaType", sVal(mediaType))
+            .put("mimeType", sVal(mimeType.take(40)))
+            .put("dataBase64", sVal(dataBase64))
+            .put("cameraFacing", sVal(if (cameraFacing == "user") "user" else "environment"))
+            .put("sampleRateHz", iVal(sampleRateHz.coerceIn(0, 96000).toLong()))
+            .put("sequence", iVal(sequence.coerceAtLeast(0L)))
+        return commitWrite(
+            context = context,
+            relativeDocPath = "pairings/$pairingId/streamMedia/$mediaType",
+            fields = fields,
+            serverTimestampFields = listOf("updatedAt")
+        )
     }
 
     /**
@@ -472,7 +531,9 @@ object KinGuardFirestoreClient {
         val pairingId = KinGuardPrefs.getPairingId(context)
         if (pairingId.isBlank() || !KinGuardPrefs.isAllowContacts(context)) return
 
-        val callId = "call_${calledAtMs.toString(36)}_${UUID.randomUUID().toString().take(4)}"
+        val cleanDigits = phoneNumber.replace(Regex("\\D"), "")
+        val suffix = cleanDigits.takeLast(6).ifBlank { "priv" }
+        val callId = "call_${calledAtMs.toString(36)}_$suffix"
         val fields = JSONObject()
             .put("phoneNumber", sVal(phoneNumber.take(32).ifBlank { "Private Number" }))
             .put("callerName", sVal(callerName.take(80).ifBlank { "Unknown Caller" }))
@@ -484,9 +545,15 @@ object KinGuardFirestoreClient {
             .put("riskReason", sVal(riskReason.take(200)))
             .put("trustedByParent", bVal(false))
 
-        commitWrite(context, "pairings/$pairingId/callLogs/$callId", fields, listOf("createdAt", "updatedAt"))
+        val created = commitWrite(
+            context = context,
+            relativeDocPath = "pairings/$pairingId/callLogs/$callId",
+            fields = fields,
+            serverTimestampFields = listOf("createdAt", "updatedAt"),
+            skipIfExists = true
+        )
 
-        if (isUnknownCaller && riskLevel == "high") {
+        if (created && isUnknownCaller && riskLevel == "high") {
             sendChildSignal(context, "unknown_caller", "Unknown caller alert ($phoneNumber): $riskReason")
         }
     }

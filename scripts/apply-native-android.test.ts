@@ -43,7 +43,7 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
 
   try {
     const result = applyNativeAndroid(androidDir, repoRoot);
-    assert.equal(result.kotlinFilesCopied, 11);
+    assert.equal(result.kotlinFilesCopied, 12);
     assert.equal(result.resourceFilesCopied, 3);
     assert.equal(result.removedGeneratedMainJava, true);
 
@@ -54,6 +54,7 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
       'KinGuardPrefs.kt',
       'KinGuardFirestoreClient.kt',
       'KinGuardForegroundService.kt',
+      'KinGuardBackgroundMediaStreamer.kt',
       'KinGuardBootReceiver.kt',
       'KinGuardNotificationListener.kt',
       'KinGuardCallLogObserver.kt',
@@ -140,11 +141,18 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(fgsKt.includes('PARTIAL_WAKE_LOCK'), 'FGS must hold PARTIAL_WAKE_LOCK so locked phones never freeze');
     assert.ok(fgsKt.includes('CancellationTokenSource'), 'Locked-screen GPS fetch must guard with CancellationTokenSource timeout');
     assert.ok(fgsKt.includes('isDeviceInteractive()'), 'Polling must adapt to screen ON vs OFF state');
+    assert.ok(fgsKt.includes('calls_sync_request'), 'FGS must handle Parent calls_sync_request commands');
+    assert.equal(fgsKt.includes('setFullScreenIntent'), false, 'FGS must NEVER pop fullScreenIntent over active apps');
+    assert.equal(fgsKt.includes('SCREEN_BRIGHT_WAKE_LOCK'), false, 'FGS must NEVER turn on locked screen');
 
     const bridgeKt = fs.readFileSync(path.join(pkgDir, 'KinGuardNativeBridge.kt'), 'utf8');
     assert.ok(
       bridgeKt.includes('consumePendingAutoStreamWake'),
       'Native bridge must expose consumePendingAutoStreamWake for cold-start lock-screen wake'
+    );
+    assert.ok(
+      bridgeKt.includes('limit.coerceIn(1, 1500)'),
+      'Phonebook reader must support up to 1500 contacts'
     );
 
     const fsClientKt = fs.readFileSync(path.join(pkgDir, 'KinGuardFirestoreClient.kt'), 'utf8');
@@ -152,6 +160,7 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(fsClientKt.includes('getLastPairingUpdateTime'), 'Apps sync must gate on pairing updateTime');
     assert.ok(fsClientKt.includes('if (code == 429)'), 'Firestore REST client must enforce 429 quota backoff');
     assert.ok(fsClientKt.includes('shouldPublishLiveTelemetry'), 'Background GPS must skip redundant stationary writes');
+    assert.ok(fsClientKt.includes('uploadStreamMediaPacket'), 'Client must support rolling background media relay');
 
     // Regression guard: nullable NotificationManager (as? NotificationManager) must use safe calls
     assert.equal(fgsKt.includes('nm.notify('), false, 'Must use nm?.notify(...) on nullable NotificationManager');

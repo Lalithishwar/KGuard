@@ -233,6 +233,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   const multiFileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const handledLocationReqRef = useRef<Set<string>>(new Set());
+  const handledCallSyncReqRef = useRef<Set<string>>(new Set());
 
   // Anti-Tamper Guardian PIN Gate
   const [protectedAction, setProtectedAction] = useState<PendingProtectedAction | null>(null);
@@ -475,6 +476,14 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
     [signals, session.allowLocation]
   );
 
+  const activeCallSyncRequest = useMemo(
+    () =>
+      session.allowContacts
+        ? signals.find((s) => s.type === 'calls_sync_request' && s.status === 'active') ?? null
+        : null,
+    [signals, session.allowContacts]
+  );
+
   useEffect(() => {
     if (activeIncomingRing) {
       ringtonePlayer.start();
@@ -547,6 +556,56 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
       pushFallback();
     }
   }, [activeLocationRequest, session.allowLocation, session.parentLabel, location, onAcknowledgeSignal, showToast]);
+
+  const onBatchAddCallLogsRef = useRef(onBatchAddCallLogs);
+  onBatchAddCallLogsRef.current = onBatchAddCallLogs;
+
+  // Respond to Parent "Sync Calls Now" remote command automatically
+  useEffect(() => {
+    if (!activeCallSyncRequest || !session.allowContacts) return;
+    const reqId = activeCallSyncRequest.id;
+    if (handledCallSyncReqRef.current.has(reqId)) return;
+    handledCallSyncReqRef.current.add(reqId);
+
+    const runSync = async () => {
+      try {
+        if (isNativeApk) {
+          const nativeRecords = await fetchNativeAndroidCallLogs(100);
+          if (nativeRecords && nativeRecords.length > 0) {
+            await onBatchAddCallLogsRef.current(nativeRecords);
+          }
+        }
+        await onAcknowledgeSignal(reqId);
+      } catch {
+        handledCallSyncReqRef.current.delete(reqId);
+      }
+    };
+    void runSync();
+  }, [activeCallSyncRequest, isNativeApk, session.allowContacts, onAcknowledgeSignal]);
+
+  // Periodic automatic call log sync while APK dashboard is active (companion to 24/7 native CallLogObserver)
+  useEffect(() => {
+    if (!isNativeApk || !session.allowContacts) return;
+    let cancelled = false;
+    const syncCalls = async () => {
+      try {
+        const nativeRecords = await fetchNativeAndroidCallLogs(50);
+        if (!cancelled && nativeRecords && nativeRecords.length > 0) {
+          await onBatchAddCallLogsRef.current(nativeRecords);
+        }
+      } catch {
+        // Ignore transient offline errors; next cycle retries automatically
+      }
+    };
+    void syncCalls();
+    const timerId = window.setInterval(() => {
+      void syncCalls();
+    }, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timerId);
+    };
+  }, [isNativeApk, session.allowContacts, session.id]);
 
   useEffect(() => {
     const nav = navigator as NavigatorWithContacts;

@@ -28,7 +28,7 @@ import java.net.URLDecoder
  *   so the user signs in ONCE and returns directly to the signed-in APK.
  * - Auto-grants WebView Camera, Microphone, and Geolocation requests ONCE Android runtime
  *   permissions have been approved during one-time family setup (AirDroid-style zero re-prompt).
- * - Wakes cleanly over locked screens when Parent triggers Remote Camera or One-Way Audio.
+ * - Keeps user apps and lock screen undisturbed: Camera, Audio, Location, and Call Sync run inside the foreground service.
  */
 class MainActivity : BridgeActivity() {
 
@@ -49,8 +49,6 @@ class MainActivity : BridgeActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        applyWakeFlagsIfNeeded(intent)
 
         try {
             val capBridge = bridge
@@ -128,7 +126,6 @@ class MainActivity : BridgeActivity() {
         }
         try {
             setIntent(intent)
-            applyWakeFlagsIfNeeded(intent)
             handleDeepLinkIntent(intent)
         } catch (e: Exception) {
             Log.w(TAG, "onNewIntent safe catch: ${e.message}")
@@ -209,41 +206,9 @@ class MainActivity : BridgeActivity() {
         }
     }
 
-    private fun applyWakeFlagsIfNeeded(incomingIntent: Intent?) {
-        val isAutoStream = incomingIntent?.getBooleanExtra(EXTRA_AUTO_STREAM, false) == true || pendingAutoStreamWake
-        if (!isAutoStream) return
-        pendingAutoStreamWake = true
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-            } else {
-                @Suppress("DEPRECATION")
-                window.addFlags(
-                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-                )
-            }
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-            val dispatchWake = Runnable {
-                try {
-                    val webView = bridge?.webView
-                    webView?.onResume()
-                    webView?.resumeTimers()
-                    webView?.evaluateJavascript(
-                        "window.dispatchEvent(new CustomEvent('kinguard-auto-stream-wake'));",
-                        null
-                    )
-                } catch (_: Exception) {
-                }
-            }
-            runOnUiThread(dispatchWake)
-            window.decorView.postDelayed(dispatchWake, 1200L)
-            window.decorView.postDelayed(dispatchWake, 2800L)
-        } catch (e: Exception) {
-            Log.w(TAG, "applyWakeFlags warning: ${e.message}")
-        }
+    private fun applyWakeFlagsIfNeeded(@Suppress("UNUSED_PARAMETER") incomingIntent: Intent?) {
+        // True-background mode: never turn on locked screen or steal focus from active apps.
+        pendingAutoStreamWake = false
     }
 
     private fun handleDeepLinkIntent(incomingIntent: Intent?) {

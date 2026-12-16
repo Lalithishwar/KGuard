@@ -13,7 +13,7 @@ test('firestore.rules enforces default-deny catch-all and rules_version 2', () =
   assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
 });
 
-test('firestore.rules validates all 13 blueprint collections and Master Gate helpers', () => {
+test('firestore.rules validates all 14 blueprint collections and Master Gate helpers', () => {
   const expectedCollections = [
     'match /pairings/{pairingId}',
     'match /telemetry/{telemetryId}',
@@ -22,6 +22,7 @@ test('firestore.rules validates all 13 blueprint collections and Master Gate hel
     'match /callLogs/{callId}',
     'match /notifications/{notifId}',
     'match /streams/{streamId}',
+    'match /streamMedia/{mediaId}',
     'match /signals/{signalId}',
     'match /apps/{appId}',
     'match /messages/{messageId}',
@@ -33,10 +34,12 @@ test('firestore.rules validates all 13 blueprint collections and Master Gate hel
     assert.ok(rulesText.includes(col), `Missing match block: ${col}`);
   }
   assert.ok(rulesText.includes('isValidSharedFileChunk'), 'Missing SharedFileChunk validator');
+  assert.ok(rulesText.includes('isValidStreamMediaPacket'), 'Missing StreamMediaPacket validator');
   assert.ok(rulesText.includes('location_request'), 'Missing location_request signal rule');
   assert.ok(rulesText.includes('unknown_caller'), 'Missing unknown_caller signal rule');
   assert.ok(rulesText.includes('stream_request'), 'Missing stream_request signal rule');
-  assert.equal(Object.keys(blueprint.firestore).length, 13);
+  assert.ok(rulesText.includes('calls_sync_request'), 'Missing calls_sync_request signal rule');
+  assert.equal(Object.keys(blueprint.firestore).length, 14);
 });
 
 test('Dirty Dozen invariants: email_verified, terminal state lock, affectedKeys, request.time, array bounds, and Master Gate permissions', () => {

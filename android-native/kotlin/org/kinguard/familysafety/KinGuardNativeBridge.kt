@@ -221,7 +221,7 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
             ) ?: return arr.toString()
 
             cursor.use { c ->
-                while (c.moveToNext() && arr.length() < limit.coerceIn(1, 300)) {
+                while (c.moveToNext() && arr.length() < limit.coerceIn(1, 1500)) {
                     val name = c.getString(0)?.trim() ?: ""
                     val phone = c.getString(1)?.trim() ?: ""
                     val norm = KinGuardPrefs.normalizePhoneDigits(phone)

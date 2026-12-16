@@ -161,7 +161,7 @@ service cloud.firestore {
     function isValidSignal(data) {
       return data.keys().hasAll(['type', 'senderRole', 'senderUid', 'message', 'status', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['type', 'senderRole', 'senderUid', 'message', 'status', 'createdAt', 'updatedAt']) &&
-        data.type in ['ring', 'location_request', 'checkin', 'sos', 'app_installed', 'tamper', 'safety_message', 'unknown_caller', 'stream_request'] &&
+        data.type in ['ring', 'location_request', 'checkin', 'sos', 'app_installed', 'tamper', 'safety_message', 'unknown_caller', 'stream_request', 'calls_sync_request'] &&
         data.senderRole in ['parent', 'child'] &&
         data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.message is string && data.message.size() <= 200 &&
@@ -441,6 +441,34 @@ service cloud.firestore {
         data.parentIceCandidates is list && data.parentIceCandidates.size() <= 40 && (data.parentIceCandidates.size() == 0 || data.parentIceCandidates[0] is string) &&
         data.childIceCandidates is list && data.childIceCandidates.size() <= 40 && (data.childIceCandidates.size() == 0 || data.childIceCandidates[0] is string) &&
         data.cameraFacing in ['environment', 'user'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStreamMediaPacket(data) {
+      return data.keys().hasAll([
+          'mediaType',
+          'mimeType',
+          'dataBase64',
+          'cameraFacing',
+          'sampleRateHz',
+          'sequence',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'mediaType',
+          'mimeType',
+          'dataBase64',
+          'cameraFacing',
+          'sampleRateHz',
+          'sequence',
+          'updatedAt'
+        ]) &&
+        data.mediaType in ['video', 'audio'] &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 40 &&
+        data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 350000 &&
+        data.cameraFacing in ['environment', 'user'] &&
+        data.sampleRateHz is number && data.sampleRateHz >= 0 && data.sampleRateHz <= 96000 &&
+        data.sequence is number && data.sequence >= 0 && data.sequence <= 9999999999999 &&
         data.updatedAt is timestamp;
     }
 
@@ -748,6 +776,12 @@ service cloud.firestore {
               incoming().senderRole == 'parent' &&
               incoming().type == 'stream_request' &&
               get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid
+            ) ||
+            (
+              incoming().senderRole == 'parent' &&
+              incoming().type == 'calls_sync_request' &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
+              get(/databases/$(database)/documents/pairings/$(pairingId)).data.allowContacts == true
             )
           );
 
@@ -1257,10 +1291,19 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
           get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
-            // Parent can request/connect/end stream, but cannot force status == 'live' without child approval
+            // Parent can request/connect/end stream, or switch cameraFacing / update ICE while already live
             (
               get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid &&
-              incoming().status in ['idle', 'requested', 'connecting', 'ended']
+              (
+                incoming().status in ['idle', 'requested', 'connecting', 'ended'] ||
+                (
+                  resource != null &&
+                  existing().status == 'live' &&
+                  incoming().status == 'live' &&
+                  incoming().mode == existing().mode &&
+                  incoming().requestedByUid == existing().requestedByUid
+                )
+              )
             ) ||
             // Child can approve ('live'), exchange SDP/ICE, or immediately end stream
             (
@@ -1272,6 +1315,47 @@ service cloud.firestore {
         allow delete: if isVerified() &&
           isValidPairingId(pairingId) &&
           streamId == 'active' &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /pairings/{pairingId}/streamMedia/{mediaId}
+      // Rolling native background JPEG frame ('video') and WAV audio ('audio')
+      // -----------------------------------------------------------------------
+      match /streamMedia/{mediaId} {
+        allow get: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          mediaId in ['video', 'audio'] &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow list: if isSignedIn() &&
+          isValidPairingId(pairingId) &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||
+            get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid
+          );
+
+        allow create, update: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          mediaId in ['video', 'audio'] &&
+          isValidStreamMediaPacket(incoming()) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' &&
+          get(/databases/$(database)/documents/pairings/$(pairingId)).data.childUid == request.auth.uid;
+
+        allow delete: if isVerified() &&
+          isValidPairingId(pairingId) &&
+          mediaId in ['video', 'audio'] &&
           exists(/databases/$(database)/documents/pairings/$(pairingId)) &&
           get(/databases/$(database)/documents/pairings/$(pairingId)).data.status == 'paired' && (
             get(/databases/$(database)/documents/pairings/$(pairingId)).data.parentUid == request.auth.uid ||

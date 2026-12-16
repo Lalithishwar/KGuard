@@ -88,6 +88,14 @@ import { ChildSwitcherMenu } from './components/ChildSwitcherMenu';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ApkAuthBridgeScreen } from './components/ApkAuthBridgeScreen';
+import { LogoutGuardModal } from './components/LogoutGuardModal';
+import {
+  clearLogoutPinGuard,
+  readLogoutPinGuard,
+  resolveLogoutRequirement,
+  saveLogoutPinGuard,
+  type LogoutRequirement,
+} from './utils/logoutGuard';
 import { parsePairingQrPayload, type ParsedQrPairing } from './utils/qrPairing';
 import { getFriendlySyncError } from './utils/vcard';
 import {
@@ -203,6 +211,7 @@ function KinGuardApp() {
   const previousPairingIdRef = useRef<string | null>(null);
   const revokedIdsRef = useRef<Set<string>>(new Set());
   const sessionHydratedRef = useRef(false);
+  const [logoutPromptReq, setLogoutPromptReq] = useState<LogoutRequirement | null>(null);
 
   const syncMode: SyncMode = user ? 'cloud' : 'local';
   const visibleParentChildren = parentChildren.filter((c) => c.mode === syncMode);
@@ -546,10 +555,18 @@ function KinGuardApp() {
           );
           clearPermanentSession();
           clearNativeAuthSession();
+          clearLogoutPinGuard();
           setSession(null);
           setActivePairingId(null);
           setCredentials(null);
           return;
+        }
+        if (nextSession.status === 'paired') {
+          saveLogoutPinGuard(
+            nextSession.id,
+            Boolean(nextSession.tamperLockEnabled),
+            nextSession.guardianPinHash
+          );
         }
         setSession(nextSession);
       },
@@ -906,6 +923,7 @@ function KinGuardApp() {
   const handleSignOut = async () => {
     clearPermanentSession();
     clearNativeAuthSession();
+    clearLogoutPinGuard();
     await signOutUser();
     setRole(null);
     setActivePairingId(null);
@@ -1015,7 +1033,7 @@ function KinGuardApp() {
               <button
                 type="button"
                 aria-label="Sign out"
-                onClick={() => void handleSignOut()}
+                onClick={() => setLogoutPromptReq(resolveLogoutRequirement(session, readLogoutPinGuard()))}
                 className="min-h-[38px] sm:min-h-[40px] px-3 sm:px-4 py-2 rounded-xl border border-[#D1D5DB] bg-white text-xs font-medium text-[#111827] hover:bg-[#F3F4F6] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -1217,6 +1235,13 @@ function KinGuardApp() {
             onMarkCallTrusted={async (callId) => {
               await markCallTrusted(syncMode, session.id, callId);
             }}
+            onRequestCallSync={async () => {
+              await sendSafetySignal(syncMode, session.id, {
+                type: 'calls_sync_request',
+                senderRole: 'parent',
+                message: 'Parent requested latest Android call log sync',
+              });
+            }}
             subscribeFolderFiles={(folderId, cb) =>
               subscribeToFolderFiles(syncMode, session.id, folderId, cb)
             }
@@ -1343,6 +1368,25 @@ function KinGuardApp() {
           </span>
         </div>
       </footer>
+      {logoutPromptReq && (
+        <LogoutGuardModal
+          requirement={logoutPromptReq}
+          onWrongPinAttempt={async () => {
+            if (role === 'child' && session?.status === 'paired') {
+              await sendSafetySignal(syncMode, session.id, {
+                type: 'tamper',
+                senderRole: 'child',
+                message: `Failed Guardian PIN attempt while trying to sign out on ${session.childLabel}.`,
+              }).catch(() => {});
+            }
+          }}
+          onConfirmLogout={async () => {
+            setLogoutPromptReq(null);
+            await handleSignOut();
+          }}
+          onClose={() => setLogoutPromptReq(null)}
+        />
+      )}
       <OfflineIndicator />
     </div>
   );

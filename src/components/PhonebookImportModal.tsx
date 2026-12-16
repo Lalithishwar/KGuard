@@ -1,14 +1,21 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckSquare,
   Contact,
   FileUp,
   Search,
+  ShieldCheck,
   Smartphone,
   Square,
   X,
 } from 'lucide-react';
 import { getFriendlySyncError, parseVCardContacts, type ParsedVCardContact } from '../utils/vcard';
+import {
+  fetchNativeAndroidContacts,
+  getNativePermissionsStatus,
+  isNativeAndroidApk,
+  requestNativeRuntimePermissions,
+} from '../lib/nativeAndroidBridge';
 
 interface PhonebookImportModalProps {
   parentLabel: string;
@@ -44,20 +51,66 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
   const [note, setNote] = useState<string | null>(null);
   const vcfInputRef = useRef<HTMLInputElement | null>(null);
 
+  const isApk = useMemo(() => isNativeAndroidApk(), []);
+
   const hasNativeContactPicker = useMemo(() => {
+    if (isApk) return true;
     if (typeof navigator === 'undefined') return false;
     const nav = navigator as NavigatorWithContacts;
     return Boolean(nav.contacts && typeof nav.contacts.select === 'function');
-  }, []);
+  }, [isApk]);
 
-  const stageParsedList = (list: ParsedVCardContact[], label: string) => {
+  const stageParsedList = useCallback((list: ParsedVCardContact[], label: string) => {
     setStagedContacts(list);
-    // Select ALL by default so user can sync 1,000 contacts in 1 tap!
+    // Select ALL by default so user can sync 1,000+ contacts in 1 tap (or uncheck any contact)
     setSelectedIndices(new Set(list.map((_, i) => i)));
     setSourceLabel(label);
     setSearchQuery('');
     setNote(null);
-  };
+  }, []);
+
+  const loadNativeApkPhonebook = useCallback(() => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const status = getNativePermissionsStatus();
+      if (status && !status.contacts) {
+        requestNativeRuntimePermissions();
+        setNote(
+          'Please allow Contacts permission in the Android prompt, then tap "Open Android Phonebook" again.'
+        );
+        return;
+      }
+
+      const nativeContacts = fetchNativeAndroidContacts(1500);
+      if (!nativeContacts) {
+        setNote('Could not access the native Android phonebook bridge.');
+        return;
+      }
+      if (nativeContacts.length === 0) {
+        setNote(
+          'No saved phone numbers were found on this device (or Contacts permission was denied).'
+        );
+        return;
+      }
+
+      const normalized: ParsedVCardContact[] = nativeContacts.map((c) => ({
+        name: c.name || c.phone,
+        phone: c.phone,
+        relation: 'Phonebook',
+      }));
+      stageParsedList(normalized, 'Android Phonebook');
+    } finally {
+      setBusy(false);
+    }
+  }, [stageParsedList]);
+
+  // Inside the compiled Android APK, auto-load the multi-select phonebook immediately!
+  useEffect(() => {
+    if (isApk) {
+      loadNativeApkPhonebook();
+    }
+  }, [isApk, loadNativeApkPhonebook]);
 
   const handleVcfFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -86,10 +139,15 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
   };
 
   const handleNativeContactPicker = async () => {
+    if (isApk) {
+      loadNativeApkPhonebook();
+      return;
+    }
+
     const nav = navigator as NavigatorWithContacts;
     if (!nav.contacts || typeof nav.contacts.select !== 'function') {
       setNote(
-        'Direct Android Contact Picker is only available in top-level Chrome on Android. Use the .vcf Contacts File import above to Select All up to 1,000 contacts at once!'
+        'Direct multi-select Android Phonebook reads automatically inside KinGuard.apk (with Contacts permission). In desktop/other browsers, choose a .vcf export file below.'
       );
       return;
     }
@@ -114,10 +172,10 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
       const errName = (err as { name?: string })?.name ?? '';
       if (errName === 'SecurityError' || errName === 'InvalidStateError') {
         setNote(
-          'Your browser blocked the native Contact Picker here. Use the .vcf Contacts File option above to import all contacts at once.'
+          'Your browser blocked the native Contact Picker here. Use KinGuard.apk or choose a .vcf file below.'
         );
       } else {
-        setNote('Phonebook selection was canceled. You can use the .vcf file option above.');
+        setNote('Phonebook selection was canceled.');
       }
     } finally {
       setBusy(false);
@@ -191,6 +249,7 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="phonebook-import-title"
+      data-testid="phonebook-import-modal"
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <div className="max-w-lg w-full bg-white rounded-2xl border border-[#E5E9F0] p-5 sm:p-6 space-y-4 max-h-[90vh] flex flex-col">
@@ -201,8 +260,8 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
             </h2>
             <p className="text-xs text-[#4B5563] mt-0.5">
               {stagedContacts.length > 0
-                ? `Loaded ${stagedContacts.length} contacts from ${sourceLabel}. Use Select All to sync everyone in one tap.`
-                : `Sync up to 1,000 contacts to ${parentLabel} with one-tap Select All.`}
+                ? `Loaded ${stagedContacts.length} contacts from ${sourceLabel}. Check/uncheck or use Select All to save.`
+                : `Select contacts directly from the Android Phonebook to sync with ${parentLabel}.`}
             </p>
           </div>
           <button
@@ -217,19 +276,48 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
 
         {stagedContacts.length === 0 ? (
           <div className="space-y-4 overflow-y-auto">
-            {/* Method 1: Recommended .vcf Import (Select All up to 1,000 contacts!) */}
+            {/* Primary Option: Direct Android Phonebook Multi-Select */}
             <div className="p-4 rounded-xl bg-[#F2FAFA] border border-[#0D6E6E]/30 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#0D6E6E]">
-                  Best for 100 – 1,000+ Contacts (Includes Select All)
+                <span className="text-xs font-bold text-[#0D6E6E] inline-flex items-center gap-1.5">
+                  <Smartphone className="w-4 h-4" />
+                  Android Phonebook (Multi-Select &amp; Select All)
+                </span>
+                <span className="text-[11px] font-medium text-[#0D6E6E]">
+                  {isApk ? 'Native APK Ready' : hasNativeContactPicker ? 'Supported' : 'APK / Chrome'}
                 </span>
               </div>
               <p className="text-xs text-[#374151] leading-relaxed">
-                Android&rsquo;s built-in browser picker forces tapping contacts one by one. To{' '}
-                <strong>Select All</strong> contacts at once: open Android{' '}
-                <strong>Contacts → Fix &amp; manage → Export to file (.vcf)</strong>, then choose
-                that file here.
+                Load saved phonebook contacts directly with checkboxes and one-tap Select All—no{' '}
+                <span className="font-mono">.vcf</span> export required inside KinGuard.apk.
               </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleNativeContactPicker()}
+                data-testid="open-android-phonebook-btn"
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Contact className="w-4 h-4" />
+                {busy ? 'Loading Phonebook…' : 'Open Android Phonebook'}
+              </button>
+              {isApk && (
+                <button
+                  type="button"
+                  onClick={() => requestNativeRuntimePermissions()}
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-white border border-[#0D6E6E]/30 text-[#0D6E6E] text-xs font-semibold hover:bg-[#E6F4F4] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Grant Contacts Permission
+                </button>
+              )}
+            </div>
+
+            {/* Secondary Option: .vcf File Upload (useful on desktop web browser) */}
+            <div className="p-4 rounded-xl bg-[#F7F8FA] border border-[#E5E9F0] space-y-2.5">
+              <span className="text-xs font-semibold text-[#111827] block">
+                Optional: Import from .vcf Contacts File (Desktop / Browser Backup)
+              </span>
               <input
                 ref={vcfInputRef}
                 type="file"
@@ -242,36 +330,10 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
                 type="button"
                 disabled={busy}
                 onClick={() => vcfInputRef.current?.click()}
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <FileUp className="w-4 h-4" />
-                {busy ? 'Reading .vcf File…' : 'Choose .vcf Contacts File (Select All up to 1,000)'}
-              </button>
-            </div>
-
-            {/* Method 2: Native Android Contact Picker */}
-            <div className="p-4 rounded-xl bg-[#F7F8FA] border border-[#E5E9F0] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#111827] inline-flex items-center gap-1.5">
-                  <Smartphone className="w-3.5 h-3.5 text-[#0D6E6E]" />
-                  Pick Individual Contacts from Android Phonebook
-                </span>
-                <span className="text-[11px] text-[#6B7280]">
-                  {hasNativeContactPicker ? 'Supported' : 'Chrome Mobile only'}
-                </span>
-              </div>
-              <p className="text-[11px] text-[#6B7280]">
-                Good for picking a few specific contacts. Note: Chrome&rsquo;s system dialog does
-                not provide a Select All button — use .vcf above for your full phonebook.
-              </p>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleNativeContactPicker()}
                 className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-white border border-[#D1D5DB] text-[#111827] text-xs font-semibold hover:bg-[#F3F4F6] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                <Contact className="w-4 h-4 text-[#0D6E6E]" />
-                {busy ? 'Opening…' : 'Open Android Phonebook'}
+                <FileUp className="w-4 h-4 text-[#0D6E6E]" />
+                {busy ? 'Reading .vcf File…' : 'Choose .vcf Contacts File'}
               </button>
             </div>
           </div>
@@ -282,6 +344,7 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
               <button
                 type="button"
                 onClick={handleToggleSelectAll}
+                data-testid="phonebook-select-all-btn"
                 className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-[#0D6E6E] text-xs font-semibold text-[#0D6E6E] hover:bg-[#F2FAFA] inline-flex items-center gap-1.5 cursor-pointer"
               >
                 {allSelected ? (
@@ -312,7 +375,7 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
             </div>
 
             <div className="overflow-y-auto border border-[#E5E9F0] rounded-xl divide-y divide-[#F1F5F9] flex-1 min-h-[160px] max-h-[280px]">
-              {filteredEntries.slice(0, 250).map(({ contact, idx }) => {
+              {filteredEntries.slice(0, 400).map(({ contact, idx }) => {
                 const checked = selectedIndices.has(idx);
                 return (
                   <label
@@ -336,10 +399,10 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
                   </label>
                 );
               })}
-              {filteredEntries.length > 250 && (
+              {filteredEntries.length > 400 && (
                 <div className="p-3 text-center text-[11px] text-[#6B7280] bg-[#FAFBFD]">
-                  Showing first 250 in preview · All {selectedIndices.size} selected contacts will
-                  sync!
+                  Showing first 400 in preview · All {selectedIndices.size} selected contacts will
+                  save!
                 </div>
               )}
             </div>
@@ -354,15 +417,16 @@ export const PhonebookImportModal: React.FC<PhonebookImportModalProps> = ({
                 }}
                 className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D1D5DB] text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] cursor-pointer"
               >
-                Choose Another File
+                Reload / Other Source
               </button>
               <button
                 type="button"
                 disabled={busy || selectedIndices.size === 0}
                 onClick={() => void handleConfirmSync()}
+                data-testid="phonebook-save-btn"
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0B5A5A] disabled:opacity-45 cursor-pointer"
               >
-                {progressText ?? `Sync ${selectedIndices.size} Selected Contacts`}
+                {progressText ?? `Save ${selectedIndices.size} Selected Contacts`}
               </button>
             </div>
           </div>

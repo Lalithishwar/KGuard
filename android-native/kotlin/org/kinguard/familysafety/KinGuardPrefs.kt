@@ -105,6 +105,18 @@ object KinGuardPrefs {
         prefs(context).edit().putInt("lastReportedBattery", batteryLevel).apply()
     }
 
+    fun getLastSyncedCallDateMs(context: Context): Long {
+        val saved = prefs(context).getLong("lastSyncedCallDateMs", 0L)
+        return if (saved > 0L) saved else (System.currentTimeMillis() - 48L * 60L * 60L * 1000L)
+    }
+
+    fun setLastSyncedCallDateMs(context: Context, tsMs: Long) {
+        val prev = prefs(context).getLong("lastSyncedCallDateMs", 0L)
+        if (tsMs > prev) {
+            prefs(context).edit().putLong("lastSyncedCallDateMs", tsMs).apply()
+        }
+    }
+
     /**
      * Skips redundant background telemetry writes when the child phone is stationary
      * (< 25m moved within 15 minutes), while always allowing forced parent location_request writes.

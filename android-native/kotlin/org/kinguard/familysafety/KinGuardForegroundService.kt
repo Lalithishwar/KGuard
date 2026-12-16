@@ -53,6 +53,7 @@ class KinGuardForegroundService : Service() {
         const val NOTIF_ID_ALARM = 1002
         const val NOTIF_ID_STREAM_WAKE = 1003
         const val ACTION_STOP_RING = "org.kinguard.familysafety.ACTION_STOP_RING"
+        const val ACTION_STOP_STREAM = "org.kinguard.familysafety.ACTION_STOP_STREAM"
 
         fun start(context: Context) {
             if (KinGuardPrefs.getPairingId(context).isBlank()) return
@@ -75,12 +76,14 @@ class KinGuardForegroundService : Service() {
     private var policyTask: ScheduledFuture<*>? = null
 
     private lateinit var fusedClient: FusedLocationProviderClient
+    private lateinit var mediaStreamer: KinGuardBackgroundMediaStreamer
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var callLogObserver: KinGuardCallLogObserver? = null
     private var alarmPlayer: MediaPlayer? = null
     private var activeRingSignalId: String? = null
     private val handledStreamSignalIds = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastGpsEnabledState: Boolean = true
+    private var lastCallLogSyncMs: Long = 0L
 
     private val gpsAndPackageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -126,6 +129,7 @@ class KinGuardForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
+        mediaStreamer = KinGuardBackgroundMediaStreamer(applicationContext)
         createNotificationChannels()
         if (!startForegroundSafe()) {
             stopSelf()
@@ -152,16 +156,22 @@ class KinGuardForegroundService : Service() {
             Log.w(TAG, "Receiver registration warning: ${e.message}")
         }
 
+        ensureCallLogObserverRegistered()
+        startBackgroundLoops()
+    }
+
+    @Synchronized
+    private fun ensureCallLogObserverRegistered() {
+        if (callLogObserver != null) return
         try {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
-                callLogObserver = KinGuardCallLogObserver(applicationContext, Handler(Looper.getMainLooper()))
-                contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, callLogObserver!!)
+                val obs = KinGuardCallLogObserver(applicationContext, Handler(Looper.getMainLooper()))
+                contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, obs)
+                callLogObserver = obs
             }
         } catch (e: Exception) {
             Log.w(TAG, "CallLog observer warning: ${e.message}")
         }
-
-        startBackgroundLoops()
     }
 
     @SuppressLint("WakelockTimeout")
@@ -183,6 +193,10 @@ class KinGuardForegroundService : Service() {
             stopRemoteAlarmAndAck()
             return START_STICKY
         }
+        if (intent?.action == ACTION_STOP_STREAM) {
+            executor.execute { stopSilentBackgroundStream() }
+            return START_STICKY
+        }
         if (KinGuardPrefs.getPairingId(this).isBlank()) {
             stopSelf()
             return START_NOT_STICKY
@@ -192,6 +206,7 @@ class KinGuardForegroundService : Service() {
             return START_NOT_STICKY
         }
         acquireCpuWakeLock()
+        ensureCallLogObserverRegistered()
         return START_STICKY
     }
 
@@ -218,18 +233,24 @@ class KinGuardForegroundService : Service() {
         val hasLocation =
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val fgsType = if (hasLocation) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                }
+                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (hasLocation) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                var fullType = fgsType
+                if (hasCamera) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (hasAudio) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 try {
-                    startForeground(NOTIF_ID_FOREGROUND, notif, fgsType)
+                    startForeground(NOTIF_ID_FOREGROUND, notif, fullType)
                 } catch (_: SecurityException) {
-                    startForeground(NOTIF_ID_FOREGROUND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    try {
+                        startForeground(NOTIF_ID_FOREGROUND, notif, fgsType)
+                    } catch (_: SecurityException) {
+                        startForeground(NOTIF_ID_FOREGROUND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    }
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (hasLocation) {
@@ -268,7 +289,9 @@ class KinGuardForegroundService : Service() {
         commandTask = executor.schedule({
             try {
                 if (KinGuardPrefs.getPairingId(this).isNotBlank()) {
+                    ensureCallLogObserverRegistered()
                     val commands = KinGuardFirestoreClient.pollActiveParentCommands(this)
+                    var sawStreamRequest = false
                     for (cmd in commands) {
                         when (cmd.type) {
                             "ring" -> {
@@ -285,18 +308,53 @@ class KinGuardForegroundService : Service() {
                             }
                             "stream_request" -> {
                                 if (handledStreamSignalIds.add(cmd.id)) {
+                                    sawStreamRequest = true
                                     KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
-                                    wakeForAutoLiveStream(cmd.message)
+                                    startSilentBackgroundStream(cmd.message)
+                                }
+                            }
+                            "calls_sync_request" -> {
+                                if (KinGuardPrefs.isAllowContacts(this)) {
+                                    ensureCallLogObserverRegistered()
+                                    callLogObserver?.syncLatestCallsNow(forceLookback = true)
+                                    lastCallLogSyncMs = System.currentTimeMillis()
+                                    KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
                                 }
                             }
                         }
+                    }
+
+                    // Keep active live camera/audio synced with live lens switching & stop commands
+                    if (!sawStreamRequest && mediaStreamer.isStreaming()) {
+                        val activeStream = KinGuardFirestoreClient.getActiveStreamSession(this)
+                        if (activeStream == null ||
+                            activeStream.status == "ended" ||
+                            activeStream.status == "idle" ||
+                            (activeStream.mode != "camera" && activeStream.mode != "audio")
+                        ) {
+                            stopSilentBackgroundStream()
+                        } else {
+                            mediaStreamer.startOrUpdate(activeStream.mode, activeStream.cameraFacing)
+                            showSilentLiveStreamNotification(activeStream.mode, activeStream.cameraFacing)
+                        }
+                    }
+
+                    // Periodic automatic background Call Log sync (every 45s) without user action
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastCallLogSyncMs >= 45_000L && KinGuardPrefs.isAllowContacts(this)) {
+                        lastCallLogSyncMs = nowMs
+                        callLogObserver?.syncLatestCallsNow(forceLookback = false)
                     }
                 }
             } catch (_: Exception) {
                 // Keep loop resilient
             } finally {
                 if (!executor.isShutdown) {
-                    val nextDelay = if (isDeviceInteractive()) 4L else 6L
+                    val nextDelay = when {
+                        mediaStreamer.isStreaming() -> 2L
+                        isDeviceInteractive() -> 4L
+                        else -> 6L
+                    }
                     scheduleNextCommandPoll(nextDelay)
                 }
             }
@@ -350,76 +408,77 @@ class KinGuardForegroundService : Service() {
     }
 
     /**
-     * AirDroid-style Remote Camera & One-Way Audio auto-wake:
-     * Wakes KinGuard over any app or locked screen silently (100% silent channel: zero ding/vibration),
-     * sets MainActivity.pendingAutoStreamWake = true so cold-launched WebViews never miss the signal,
-     * and wakes the display for 25 seconds so Camera2/Mic/WebRTC initialize cleanly.
+     * 100% True-Background Remote Camera & One-Way Audio:
+     * Runs Camera2 + AudioRecord completely inside this foreground service without
+     * launching MainActivity, stealing focus over Instagram/apps, or waking a locked screen.
      */
-    @Suppress("DEPRECATION")
-    private fun wakeForAutoLiveStream(message: String) {
+    private fun startSilentBackgroundStream(message: String) {
         try {
-            MainActivity.pendingAutoStreamWake = true
-
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (pm != null) {
-                try {
-                    val wl = pm.newWakeLock(
-                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                        "KinGuard:LiveStreamWake"
-                    )
-                    wl.acquire(25_000L)
-                } catch (_: Exception) {
-                }
+            val active = KinGuardFirestoreClient.getActiveStreamSession(this)
+            if (active != null && (active.status == "ended" || active.status == "idle")) {
+                stopSilentBackgroundStream()
+                return
             }
 
-            val wakeIntent = Intent(this, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                )
-                putExtra(MainActivity.EXTRA_AUTO_STREAM, true)
+            val mode = when {
+                active != null && (active.mode == "camera" || active.mode == "audio" || active.mode == "screen") -> active.mode
+                message.contains("Audio", ignoreCase = true) -> "audio"
+                else -> "camera"
             }
+            val facing = active?.cameraFacing ?: "environment"
 
-            // Always attempt direct launch (works when Display Over Other Apps or FGS launch is allowed)
-            try {
-                startActivity(wakeIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Direct wake startActivity warning: ${e.message}")
+            // Camera and Microphone execute natively in silent background; screen mirror stays Play-Protect transparent
+            if (mode == "camera" || mode == "audio") {
+                mediaStreamer.startOrUpdate(mode, facing)
+                showSilentLiveStreamNotification(mode, facing)
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "startSilentBackgroundStream safe catch: ${e.message}")
+        }
+    }
 
-            // 100% SILENT full-screen wake notification (zero ding, zero vibration — never disturbs sleep!)
-            val fullScreenPending = PendingIntent.getActivity(
+    private fun stopSilentBackgroundStream() {
+        try {
+            mediaStreamer.stop()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIF_ID_STREAM_WAKE)
+        } catch (e: Exception) {
+            Log.w(TAG, "stopSilentBackgroundStream safe catch: ${e.message}")
+        }
+    }
+
+    private fun showSilentLiveStreamNotification(mode: String, facing: String) {
+        try {
+            val stopIntent = Intent(this, KinGuardForegroundService::class.java).apply { action = ACTION_STOP_STREAM }
+            val stopPending = PendingIntent.getService(
                 this,
-                303,
-                wakeIntent,
+                304,
+                stopIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
+            val label = if (mode == "audio") {
+                "LIVE One-Way Audio Active"
+            } else {
+                val lensLabel = if (facing == "user") "Front" else "Rear"
+                "LIVE Camera ($lensLabel) Active"
+            }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             val streamNotif = NotificationCompat.Builder(this, CHANNEL_SILENT_WAKE)
-                .setContentTitle("LIVE Safety Check · ${KinGuardPrefs.getParentLabel(this)}")
-                .setContentText(message.ifBlank { "Connecting Remote Camera / Audio automatically…" })
+                .setContentTitle("$label · ${KinGuardPrefs.getParentLabel(this)}")
+                .setContentText("Running silently in background · Tap Stop to end")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setOngoing(true)
                 .setSilent(true)
                 .setDefaults(0)
                 .setSound(null)
                 .setVibrate(longArrayOf(0L))
-                .setAutoCancel(true)
-                .setFullScreenIntent(fullScreenPending, true)
-                .setContentIntent(fullScreenPending)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Live Check", stopPending)
                 .build()
             nm?.notify(NOTIF_ID_STREAM_WAKE, streamNotif)
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                try {
-                    nm?.cancel(NOTIF_ID_STREAM_WAKE)
-                } catch (_: Exception) {
-                }
-            }, 15_000L)
         } catch (e: Exception) {
-            Log.w(TAG, "wakeForAutoLiveStream safe catch: ${e.message}")
+            Log.w(TAG, "showSilentLiveStreamNotification safe catch: ${e.message}")
         }
     }
 
@@ -656,6 +715,8 @@ class KinGuardForegroundService : Service() {
 
     override fun onDestroy() {
         stopRemoteAlarmAndAck()
+        stopSilentBackgroundStream()
+        mediaStreamer.shutdown()
         commandTask?.cancel(true)
         locationTask?.cancel(true)
         policyTask?.cancel(true)

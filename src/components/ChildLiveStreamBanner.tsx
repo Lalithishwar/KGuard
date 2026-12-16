@@ -11,7 +11,10 @@ import {
   stopMediaStream,
 } from '../lib/webrtcStream';
 import { endLiveStream, updateLiveStreamSignaling } from '../lib/syncService';
-import { consumePendingAutoStreamWake } from '../lib/nativeAndroidBridge';
+import {
+  consumePendingAutoStreamWake,
+  isNativeAndroidApk,
+} from '../lib/nativeAndroidBridge';
 
 interface ChildLiveStreamBannerProps {
   syncMode: SyncMode;
@@ -252,7 +255,16 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
       return;
     }
 
-    // Auto-connect Remote Camera & One-Way Audio immediately once one-time Android/browser permission is granted!
+    // Inside compiled Android APK, Camera & Audio run 100% natively inside KinGuardForegroundService
+    // in the background — WebView only handles WebRTC for Screen Mirror (or non-APK web browsers).
+    const handledByNativeBgService =
+      isNativeAndroidApk() && (activeStream.mode === 'camera' || activeStream.mode === 'audio');
+
+    if (handledByNativeBgService) {
+      return;
+    }
+
+    // Auto-connect Remote Camera & One-Way Audio immediately once one-time browser permission is granted!
     const needsStart =
       (activeStream.status === 'requested' ||
         (activeStream.status === 'connecting' && !activeStream.offerSdp)) &&

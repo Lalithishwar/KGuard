@@ -7,6 +7,7 @@ import {
   PhoneMissed,
   PhoneOff,
   PhoneOutgoing,
+  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import type { CallLogEntry } from '../types';
@@ -19,15 +20,18 @@ interface ParentCallsPanelProps {
   callLogs: CallLogEntry[];
   allowContacts: boolean;
   onMarkTrusted: (callId: string) => Promise<void>;
+  onRequestCallSync?: () => Promise<void>;
 }
 
 export const ParentCallsPanel: React.FC<ParentCallsPanelProps> = ({
   callLogs,
   allowContacts,
   onMarkTrusted,
+  onRequestCallSync,
 }) => {
   const [filter, setFilter] = useState<CallFilter>('all');
   const [trustingId, setTrustingId] = useState<string | null>(null);
+  const [syncingCalls, setSyncingCalls] = useState(false);
 
   const highRiskCount = useMemo(
     () => callLogs.filter((c) => c.isUnknownCaller && !c.trustedByParent && c.riskLevel === 'high').length,
@@ -54,6 +58,16 @@ export const ParentCallsPanel: React.FC<ParentCallsPanelProps> = ({
       await onMarkTrusted(callId);
     } finally {
       setTrustingId(null);
+    }
+  };
+
+  const handleRequestSync = async () => {
+    if (!onRequestCallSync || syncingCalls) return;
+    setSyncingCalls(true);
+    try {
+      await onRequestCallSync();
+    } finally {
+      setSyncingCalls(false);
     }
   };
 
@@ -115,6 +129,18 @@ export const ParentCallsPanel: React.FC<ParentCallsPanelProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            {onRequestCallSync && (
+              <button
+                type="button"
+                data-testid="sync-calls-now-btn"
+                disabled={syncingCalls}
+                onClick={() => void handleRequestSync()}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#0D6E6E]/40 bg-[#F2FAFA] text-[#0D6E6E] hover:bg-[#E6F4F4] disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingCalls ? 'animate-spin' : ''}`} />
+                {syncingCalls ? 'Requesting…' : 'Sync Calls Now'}
+              </button>
+            )}
             {(
               [
                 ['all', `All (${callLogs.length})`],

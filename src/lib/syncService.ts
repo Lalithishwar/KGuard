@@ -42,6 +42,7 @@ import type {
   SharedFolder,
   SharedFolderFile,
   SignalType,
+  StreamMediaPacket,
   StreamMode,
   StreamStatus,
   SyncMode,
@@ -987,6 +988,8 @@ export async function sendSafetySignal(
       ? 'Parent is ringing your phone'
       : params.type === 'location_request'
       ? 'Parent requested your instant live GPS location'
+      : params.type === 'calls_sync_request'
+      ? 'Parent requested latest device call logs sync now'
       : params.type === 'sos'
       ? 'Emergency SOS alert from child device'
       : params.type === 'tamper'
@@ -2651,10 +2654,15 @@ export async function requestLiveStream(
       throw new Error('Devices must be paired first.');
     }
     record.activeStream = nextStream;
+    record.streamMedia = {};
     writeLocalStore(store);
   } else {
     const path = `pairings/${pairingId}/streams/active`;
     try {
+      await Promise.all([
+        deleteDoc(doc(db, 'pairings', pairingId, 'streamMedia', 'video')).catch(() => {}),
+        deleteDoc(doc(db, 'pairings', pairingId, 'streamMedia', 'audio')).catch(() => {}),
+      ]);
       await setDoc(doc(db, 'pairings', pairingId, 'streams', 'active'), {
         mode: nextStream.mode,
         status: 'requested',
@@ -2737,6 +2745,30 @@ export async function updateLiveStreamSignaling(
   const docRef = doc(db, 'pairings', pairingId, 'streams', 'active');
   const path = `pairings/${pairingId}/streams/active`;
   try {
+    const partial: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.mode !== undefined) partial.mode = updates.mode;
+    if (updates.status !== undefined) partial.status = updates.status;
+    if (updates.offerSdp !== undefined) partial.offerSdp = updates.offerSdp.slice(0, 16000);
+    if (updates.answerSdp !== undefined) partial.answerSdp = updates.answerSdp.slice(0, 16000);
+    if (updates.parentIceCandidates !== undefined) {
+      partial.parentIceCandidates = updates.parentIceCandidates.map(String).slice(0, 40);
+    }
+    if (updates.childIceCandidates !== undefined) {
+      partial.childIceCandidates = updates.childIceCandidates.map(String).slice(0, 40);
+    }
+    if (updates.cameraFacing !== undefined) partial.cameraFacing = updates.cameraFacing;
+
+    try {
+      await updateDoc(docRef, partial);
+      return;
+    } catch (updateErr) {
+      const code = (updateErr as { code?: string })?.code ?? '';
+      const msg = updateErr instanceof Error ? updateErr.message.toLowerCase() : '';
+      if (code !== 'not-found' && !msg.includes('no document to update')) {
+        throw updateErr;
+      }
+    }
+
     const snap = await getDoc(docRef);
     const existing = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
     const nextPayload = {
@@ -2819,6 +2851,50 @@ export function subscribeToLiveStream(
       const msg = error.message.toLowerCase();
       if (msg.includes('permission') || msg.includes('insufficient')) {
         onUpdate(null);
+        return;
+      }
+      console.warn(`Firestore listener notice (${path}):`, error.message);
+    }
+  );
+}
+
+export function subscribeToStreamMedia(
+  mode: SyncMode,
+  pairingId: string,
+  onUpdate: (media: Partial<Record<'video' | 'audio', StreamMediaPacket>>) => void
+): Unsubscribe {
+  if (mode === 'local') {
+    return subscribeLocal(() => {
+      const store = readLocalStore();
+      onUpdate(store[pairingId]?.streamMedia ?? {});
+    });
+  }
+
+  const path = `pairings/${pairingId}/streamMedia`;
+  return onSnapshot(
+    collection(db, 'pairings', pairingId, 'streamMedia'),
+    (snap) => {
+      const next: Partial<Record<'video' | 'audio', StreamMediaPacket>> = {};
+      snap.forEach((docSnap) => {
+        if (docSnap.id !== 'video' && docSnap.id !== 'audio') return;
+        const data = docSnap.data();
+        next[docSnap.id] = {
+          id: docSnap.id,
+          mediaType: (data.mediaType as 'video' | 'audio') ?? docSnap.id,
+          mimeType: String(data.mimeType ?? (docSnap.id === 'video' ? 'image/jpeg' : 'audio/wav')),
+          dataBase64: String(data.dataBase64 ?? ''),
+          cameraFacing: (data.cameraFacing as CameraFacing) ?? 'environment',
+          sampleRateHz: Number(data.sampleRateHz ?? 0),
+          sequence: Number(data.sequence ?? 0),
+          updatedAtMs: toMs(data.updatedAt),
+        };
+      });
+      onUpdate(next);
+    },
+    (error) => {
+      const msg = error.message.toLowerCase();
+      if (msg.includes('permission') || msg.includes('insufficient')) {
+        onUpdate({});
         return;
       }
       console.warn(`Firestore listener notice (${path}):`, error.message);

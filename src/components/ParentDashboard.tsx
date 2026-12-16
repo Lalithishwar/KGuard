@@ -100,6 +100,7 @@ interface ParentDashboardProps {
   onDeleteMessage: (messageId: string) => Promise<void>;
   onPurgeExpiredMessages: (expiredIds: string[]) => Promise<void>;
   onMarkCallTrusted: (callId: string) => Promise<void>;
+  onRequestCallSync: () => Promise<void>;
   subscribeFolderFiles?: (
     folderId: string,
     onUpdate: (files: SharedFolderFile[]) => void
@@ -144,6 +145,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
   onDeleteMessage,
   onPurgeExpiredMessages,
   onMarkCallTrusted,
+  onRequestCallSync,
   subscribeFolderFiles,
   loadFolderFileContent,
   onStopSupervision,
@@ -450,6 +452,15 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
       showToast('Caller marked trusted.');
     } catch (err) {
       showToast(getFriendlySyncError(err, 'Could not update call log.'), 'error');
+    }
+  };
+
+  const safeRequestCallSync = async () => {
+    try {
+      await onRequestCallSync();
+      showToast(`Sync command sent to ${session.childLabel}. Recent calls will appear shortly.`);
+    } catch (err) {
+      showToast(getFriendlySyncError(err, 'Could not request call sync.'), 'error');
     }
   };
 
@@ -1028,6 +1039,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
               callLogs={callLogs}
               allowContacts={session.allowContacts}
               onMarkTrusted={safeMarkCallTrusted}
+              onRequestCallSync={safeRequestCallSync}
             />
           )}
 

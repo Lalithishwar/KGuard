@@ -78,7 +78,8 @@ export type SignalType =
   | 'tamper'
   | 'safety_message'
   | 'unknown_caller'
-  | 'stream_request';
+  | 'stream_request'
+  | 'calls_sync_request';
 
 export interface SafetySignal {
   id: string;
@@ -238,6 +239,17 @@ export interface LiveStreamSession {
   updatedAtMs: number;
 }
 
+export interface StreamMediaPacket {
+  id: 'video' | 'audio';
+  mediaType: 'video' | 'audio';
+  mimeType: string;
+  dataBase64: string;
+  cameraFacing: CameraFacing;
+  sampleRateHz: number;
+  sequence: number;
+  updatedAtMs: number;
+}
+
 export interface PushAlertPrefs {
   enabled: boolean;
   soundEnabled: boolean;
@@ -264,6 +276,7 @@ export interface LocalPairingRecord {
   callLogs?: CallLogEntry[];
   notifications?: AppNotificationEntry[];
   activeStream?: LiveStreamSession | null;
+  streamMedia?: Partial<Record<'video' | 'audio', StreamMediaPacket>>;
   signals: SafetySignal[];
   apps: TrackedApp[];
   messages: MonitoredMessage[];

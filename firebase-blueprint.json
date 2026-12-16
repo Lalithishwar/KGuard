@@ -290,6 +290,29 @@
         "updatedAt"
       ]
     },
+    "StreamMediaPacket": {
+      "title": "StreamMediaPacket",
+      "description": "Rolling native background JPEG video frame or WAV audio chunk for locked-screen / multi-app live monitoring.",
+      "type": "object",
+      "properties": {
+        "mediaType": { "type": "string", "enum": ["video", "audio"] },
+        "mimeType": { "type": "string", "maxLength": 40 },
+        "dataBase64": { "type": "string", "maxLength": 350000 },
+        "cameraFacing": { "type": "string", "enum": ["environment", "user"] },
+        "sampleRateHz": { "type": "number" },
+        "sequence": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "mediaType",
+        "mimeType",
+        "dataBase64",
+        "cameraFacing",
+        "sampleRateHz",
+        "sequence",
+        "updatedAt"
+      ]
+    },
     "SafetySignal": {
       "title": "SafetySignal",
       "description": "Real-time safety event between paired devices: ring, location request, check-in, SOS, new app install, tamper alert, flagged safety message, unknown caller alert, or stream request.",
@@ -297,7 +320,7 @@
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["ring", "location_request", "checkin", "sos", "app_installed", "tamper", "safety_message", "unknown_caller", "stream_request"]
+          "enum": ["ring", "location_request", "checkin", "sos", "app_installed", "tamper", "safety_message", "unknown_caller", "stream_request", "calls_sync_request"]
         },
         "senderRole": { "type": "string", "enum": ["parent", "child"] },
         "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -476,6 +499,10 @@
     "/pairings/{pairingId}/streams/{streamId}": {
       "schema": { "$ref": "#/entities/LiveStreamSession" },
       "description": "WebRTC P2P signaling session ('active') for transparent live screen mirror, remote camera, and one-way audio."
+    },
+    "/pairings/{pairingId}/streamMedia/{mediaId}": {
+      "schema": { "$ref": "#/entities/StreamMediaPacket" },
+      "description": "Rolling native background JPEG frame ('video') and WAV audio chunk ('audio') for live monitoring."
     },
     "/pairings/{pairingId}/signals/{signalId}": {
       "schema": { "$ref": "#/entities/SafetySignal" },

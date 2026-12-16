@@ -22,18 +22,25 @@ class KinGuardCallLogObserver(
 ) : ContentObserver(handler) {
 
     private val executor = Executors.newSingleThreadExecutor()
-    private var lastSyncedCallDateMs: Long = System.currentTimeMillis() - 5_000L
 
     override fun onChange(selfChange: Boolean) {
         super.onChange(selfChange)
-        executor.execute { syncLatestCalls() }
+        executor.execute { syncLatestCallsNow(false) }
     }
 
-    private fun syncLatestCalls() {
-        if (KinGuardPrefs.getPairingId(context).isBlank() || !KinGuardPrefs.isAllowContacts(context)) return
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
+    @Synchronized
+    fun syncLatestCallsNow(forceLookback: Boolean = false): Int {
+        if (KinGuardPrefs.getPairingId(context).isBlank() || !KinGuardPrefs.isAllowContacts(context)) return 0
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return 0
 
         val knownDigits = KinGuardPrefs.getKnownPhoneDigits(context)
+        val sinceMs = if (forceLookback) {
+            System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        } else {
+            KinGuardPrefs.getLastSyncedCallDateMs(context)
+        }
+        var syncedCount = 0
+        var newestMs = sinceMs
         try {
             val cursor = context.contentResolver.query(
                 CallLog.Calls.CONTENT_URI,
@@ -45,51 +52,67 @@ class KinGuardCallLogObserver(
                     CallLog.Calls.DATE
                 ),
                 "${CallLog.Calls.DATE} > ?",
-                arrayOf(lastSyncedCallDateMs.toString()),
-                "${CallLog.Calls.DATE} ASC"
-            ) ?: return
+                arrayOf(sinceMs.toString()),
+                "${CallLog.Calls.DATE} DESC"
+            ) ?: return 0
 
+            val batch = mutableListOf<Array<Any>>()
             cursor.use { c ->
-                while (c.moveToNext()) {
+                while (c.moveToNext() && batch.size < 40) {
                     val number = c.getString(0) ?: "Private Number"
                     val cachedName = c.getString(1) ?: ""
                     val typeInt = c.getInt(2)
                     val duration = c.getInt(3).coerceAtLeast(0)
                     val calledAt = c.getLong(4)
-                    if (calledAt > lastSyncedCallDateMs) lastSyncedCallDateMs = calledAt
-
-                    val direction = mapDirection(typeInt)
-                    val digits = KinGuardPrefs.normalizePhoneDigits(number)
-                    val isKnown = (digits.length >= 4 && knownDigits.contains(digits)) || cachedName.isNotBlank()
-
-                    val cal = Calendar.getInstance().apply { timeInMillis = calledAt }
-                    val hour = cal.get(Calendar.HOUR_OF_DAY)
-                    val isLateNight = hour >= 22 || hour < 6
-                    val isLongUnknown = !isKnown && duration >= 180
-
-                    val (riskLevel, riskReason) = when {
-                        isKnown -> "safe" to "Saved contact"
-                        isLateNight && isLongUnknown -> "high" to "Late-night long call (${duration / 60}m) with unsaved number"
-                        isLateNight -> "high" to "Late-night call (10 PM–6 AM) from unsaved number"
-                        isLongUnknown -> "high" to "Long ${duration / 60}m ${duration % 60}s call with unsaved number"
-                        else -> "medium" to "Number not found in saved family phonebook."
-                    }
-
-                    KinGuardFirestoreClient.uploadCallLog(
-                        context = context,
-                        phoneNumber = number,
-                        callerName = cachedName.ifBlank { "Unknown Caller" },
-                        direction = direction,
-                        durationSec = duration,
-                        calledAtMs = calledAt,
-                        isUnknownCaller = !isKnown,
-                        riskLevel = riskLevel,
-                        riskReason = riskReason
-                    )
+                    batch.add(arrayOf(number, cachedName, typeInt, duration, calledAt))
+                    if (calledAt > newestMs) newestMs = calledAt
                 }
+            }
+
+            // Upload oldest-to-newest within the capped batch
+            for (item in batch.asReversed()) {
+                val number = item[0] as String
+                val cachedName = item[1] as String
+                val typeInt = item[2] as Int
+                val duration = item[3] as Int
+                val calledAt = item[4] as Long
+
+                val direction = mapDirection(typeInt)
+                val digits = KinGuardPrefs.normalizePhoneDigits(number)
+                val isKnown = (digits.length >= 4 && knownDigits.contains(digits)) || cachedName.isNotBlank()
+
+                val cal = Calendar.getInstance().apply { timeInMillis = calledAt }
+                val hour = cal.get(Calendar.HOUR_OF_DAY)
+                val isLateNight = hour >= 22 || hour < 6
+                val isLongUnknown = !isKnown && duration >= 180
+
+                val (riskLevel, riskReason) = when {
+                    isKnown -> "safe" to "Saved contact"
+                    isLateNight && isLongUnknown -> "high" to "Late-night long call (${duration / 60}m) with unsaved number"
+                    isLateNight -> "high" to "Late-night call (10 PM–6 AM) from unsaved number"
+                    isLongUnknown -> "high" to "Long ${duration / 60}m ${duration % 60}s call with unsaved number"
+                    else -> "medium" to "Number not found in saved family phonebook."
+                }
+
+                KinGuardFirestoreClient.uploadCallLog(
+                    context = context,
+                    phoneNumber = number,
+                    callerName = cachedName.ifBlank { "Unknown Caller" },
+                    direction = direction,
+                    durationSec = duration,
+                    calledAtMs = calledAt,
+                    isUnknownCaller = !isKnown,
+                    riskLevel = riskLevel,
+                    riskReason = riskReason
+                )
+                syncedCount++
+            }
+            if (newestMs > sinceMs) {
+                KinGuardPrefs.setLastSyncedCallDateMs(context, newestMs)
             }
         } catch (_: Exception) {
         }
+        return syncedCount
     }
 
     companion object {
