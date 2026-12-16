@@ -246,6 +246,29 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
+    fun triggerImmediateLocationSync(): Boolean {
+        return try {
+            KinGuardForegroundService.start(
+                ctx,
+                customAction = KinGuardForegroundService.ACTION_FORCE_LOC_SYNC
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun triggerImmediateStreamCheck(): Boolean {
+        return try {
+            KinGuardForegroundService.start(ctx, wakeSync = true)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
     fun openPermissionScreen(screen: String): Boolean {
         return try {
             val intent: Intent = when (screen) {

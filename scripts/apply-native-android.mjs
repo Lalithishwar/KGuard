@@ -78,6 +78,9 @@ const MANIFEST_COMPONENTS_BLOCK = `
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="org.kinguard.familysafety.ACTION_KEEPALIVE_ALARM" />
             </intent-filter>
         </receiver>
 

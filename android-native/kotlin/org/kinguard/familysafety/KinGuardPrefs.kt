@@ -118,8 +118,8 @@ object KinGuardPrefs {
     }
 
     /**
-     * Skips redundant background telemetry writes when the child phone is stationary
-     * (< 25m moved within 15 minutes), while always allowing forced parent location_request writes.
+     * Skips redundant duplicate background writes within 60 seconds when stationary
+     * (< 15m moved), while always allowing immediate writes when moving or requested by Parent.
      */
     fun shouldPublishLiveTelemetry(
         context: Context,
@@ -128,6 +128,7 @@ object KinGuardPrefs {
         forceImmediate: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
+        saveLastKnownLocation(context, lat, lng, nowMs)
         val p = prefs(context)
         val lastMs = p.getLong("lastLiveGpsAtMs", 0L)
         if (forceImmediate || lastMs == 0L) {
@@ -138,7 +139,7 @@ object KinGuardPrefs {
         val lastLng = java.lang.Double.longBitsToDouble(p.getLong("lastLiveGpsLngBits", 0L))
         val dist = haversineMeters(lastLat, lastLng, lat, lng)
         val elapsed = nowMs - lastMs
-        return if (dist >= 15.0 || elapsed >= 3L * 60L * 1000L) {
+        return if (dist >= 15.0 || elapsed >= 60L * 1000L) {
             saveLastLiveTelemetry(context, lat, lng, nowMs)
             true
         } else {
@@ -152,6 +153,24 @@ object KinGuardPrefs {
             .putLong("lastLiveGpsLngBits", java.lang.Double.doubleToRawLongBits(lng))
             .putLong("lastLiveGpsAtMs", nowMs)
             .apply()
+    }
+
+    fun saveLastKnownLocation(context: Context, lat: Double, lng: Double, nowMs: Long = System.currentTimeMillis()) {
+        prefs(context).edit()
+            .putLong("cachedLastLatBits", java.lang.Double.doubleToRawLongBits(lat))
+            .putLong("cachedLastLngBits", java.lang.Double.doubleToRawLongBits(lng))
+            .putLong("cachedLastLocAtMs", nowMs)
+            .apply()
+    }
+
+    fun getLastKnownLocation(context: Context): Triple<Double, Double, Long>? {
+        val p = prefs(context)
+        val ts = p.getLong("cachedLastLocAtMs", 0L)
+        if (ts <= 0L) return null
+        val lat = java.lang.Double.longBitsToDouble(p.getLong("cachedLastLatBits", 0L))
+        val lng = java.lang.Double.longBitsToDouble(p.getLong("cachedLastLngBits", 0L))
+        if (!lat.isFinite() || !lng.isFinite() || (lat == 0.0 && lng == 0.0)) return null
+        return Triple(lat, lng, ts)
     }
 
     fun saveAuthAndSession(

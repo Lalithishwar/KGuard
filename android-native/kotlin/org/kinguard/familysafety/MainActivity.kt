@@ -35,6 +35,7 @@ class MainActivity : BridgeActivity() {
     companion object {
         private const val TAG = "KinGuardMain"
         private const val REQ_RUNTIME_PERMS = 4091
+        private const val REQ_BG_LOCATION = 4092
         const val EXTRA_AUTO_STREAM = "kinguard_auto_stream"
 
         @Volatile
@@ -46,6 +47,7 @@ class MainActivity : BridgeActivity() {
 
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingAuthBridgeUrl: String = "https://kingrd.ai.studio/?apkAuth=1"
+    private var pendingBgLocationFollowup: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,7 +84,7 @@ class MainActivity : BridgeActivity() {
                                 }
 
                                 if (neededAndroidPerms.isEmpty()) {
-                                    // One-time Android permission already granted — auto-grant WebRTC camera/mic immediately!
+                                    // One-time Android permission already granted — auto-grant WebRTC immediately!
                                     request.grant(request.resources)
                                 } else {
                                     pendingWebPermissionRequest?.deny()
@@ -263,7 +265,32 @@ class MainActivity : BridgeActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
+            pendingBgLocationFollowup = true
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_RUNTIME_PERMS)
+        } else {
+            pendingBgLocationFollowup = false
+            requestBackgroundLocationIfMissing()
+        }
+    }
+
+    private fun requestBackgroundLocationIfMissing() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val locGranted =
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val bgGranted =
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (locGranted && !bgGranted) {
+                try {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+                        REQ_BG_LOCATION
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Background location request warning: ${e.message}")
+                }
+            }
         }
     }
 
@@ -294,7 +321,15 @@ class MainActivity : BridgeActivity() {
                 }
             }
             if (KinGuardPrefs.getPairingId(this).isNotBlank()) {
-                KinGuardForegroundService.start(this)
+                KinGuardForegroundService.start(this, customAction = KinGuardForegroundService.ACTION_REFRESH_FGS_TYPES)
+            }
+            if (pendingBgLocationFollowup) {
+                pendingBgLocationFollowup = false
+                requestBackgroundLocationIfMissing()
+            }
+        } else if (requestCode == REQ_BG_LOCATION) {
+            if (KinGuardPrefs.getPairingId(this).isNotBlank()) {
+                KinGuardForegroundService.start(this, customAction = KinGuardForegroundService.ACTION_REFRESH_FGS_TYPES)
             }
         }
     }

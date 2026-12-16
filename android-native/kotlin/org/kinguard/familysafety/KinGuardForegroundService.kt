@@ -10,17 +10,23 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.CallLog
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -32,15 +38,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 24/7 Persistent Android Foreground Service (START_STICKY):
- * - Holds a lightweight PARTIAL_WAKE_LOCK so Samsung/Xiaomi/OnePlus Doze NEVER freezes
- *   command polling, GPS pings, Remote Ring, Camera, or One-Way Audio when the phone is locked!
- * - Fast Blaze-plan real-time polling:
- *   - Parent commands (`:runQuery` active-only): every 4s (Screen ON) / 6s (Screen OFF)
- *   - Policy & App Block sync: every 10s (Screen ON) / 25s (Screen OFF)
- *   - Background GPS & Route History: every 60s (Screen ON) / 120s (Screen OFF)
- * - 100% SILENT Remote Camera & One-Way Audio lock-screen wake (`CHANNEL_SILENT_WAKE`:
- *   zero ding sound, zero vibration, zero LED flash).
- * - Android 14/15 crash-proof foreground service type selection.
+ * - Survives app close, swipe-from-recents (`onTaskRemoved`), Doze (`AlarmManager.setAndAllowWhileIdle`
+ *   keepalive watchdog + `PARTIAL_WAKE_LOCK`), and device reboots.
+ * - Hybrid Background Location Engine:
+ *   - Continuous FusedLocationProviderClient updates on dedicated background Looper (`PRIORITY_BALANCED_POWER_ACCURACY`)
+ *   - High-accuracy parallel `getCurrentLocation` + `LocationManager` (GPS + Network + Passive) + `WifiLock`
+ *     when Parent requests instant coordinates (`location_request`) or on periodic 45s/90s cycles.
+ * - Direct `streams/active` & `:runQuery` command polling every 2–5s so Camera, Audio, Location,
+ *   and Remote Ring connect seamlessly even when locked or closed.
+ * - 100% SILENT Remote Camera & One-Way Audio (`CHANNEL_SILENT_WAKE`, zero sound/vibration/screen wake).
+ * - Full API 30–35 foreground service type elevation (`LOCATION | CAMERA | MICROPHONE | DATA_SYNC`).
  */
 class KinGuardForegroundService : Service() {
 
@@ -54,11 +61,25 @@ class KinGuardForegroundService : Service() {
         const val NOTIF_ID_STREAM_WAKE = 1003
         const val ACTION_STOP_RING = "org.kinguard.familysafety.ACTION_STOP_RING"
         const val ACTION_STOP_STREAM = "org.kinguard.familysafety.ACTION_STOP_STREAM"
+        const val ACTION_KEEPALIVE_ALARM = "org.kinguard.familysafety.ACTION_KEEPALIVE_ALARM"
+        const val ACTION_WAKE_SYNC = "org.kinguard.familysafety.ACTION_WAKE_SYNC"
+        const val ACTION_FORCE_LOC_SYNC = "org.kinguard.familysafety.ACTION_FORCE_LOC_SYNC"
+        const val ACTION_REFRESH_FGS_TYPES = "org.kinguard.familysafety.ACTION_REFRESH_FGS_TYPES"
 
-        fun start(context: Context) {
+        fun start(
+            context: Context,
+            wakeSync: Boolean = false,
+            customAction: String? = null
+        ) {
             if (KinGuardPrefs.getPairingId(context).isBlank()) return
             try {
-                val intent = Intent(context, KinGuardForegroundService::class.java)
+                val intent = Intent(context, KinGuardForegroundService::class.java).apply {
+                    if (!customAction.isNullOrBlank()) {
+                        action = customAction
+                    } else if (wakeSync) {
+                        action = ACTION_WAKE_SYNC
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
@@ -70,7 +91,7 @@ class KinGuardForegroundService : Service() {
         }
     }
 
-    private val executor = Executors.newScheduledThreadPool(3)
+    private val executor = Executors.newScheduledThreadPool(4)
     private var commandTask: ScheduledFuture<*>? = null
     private var locationTask: ScheduledFuture<*>? = null
     private var policyTask: ScheduledFuture<*>? = null
@@ -84,6 +105,36 @@ class KinGuardForegroundService : Service() {
     private val handledStreamSignalIds = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastGpsEnabledState: Boolean = true
     private var lastCallLogSyncMs: Long = 0L
+
+    private var locThread: HandlerThread? = null
+    private var locHandler: Handler? = null
+    @Volatile
+    private var continuousLocationActive: Boolean = false
+    @Volatile
+    private var latestFix: Location? = null
+    private val commandPollInFlight = AtomicBoolean(false)
+
+    private val continuousLocCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            val loc = result.lastLocation ?: return
+            latestFix = loc
+            KinGuardPrefs.saveLastKnownLocation(applicationContext, loc.latitude, loc.longitude)
+            if (KinGuardPrefs.isAllowLocation(applicationContext) && !executor.isShutdown) {
+                val battery = getBatteryPercentage()
+                executor.execute {
+                    KinGuardFirestoreClient.publishLocation(
+                        applicationContext,
+                        loc.latitude,
+                        loc.longitude,
+                        loc.accuracy.toDouble(),
+                        if (loc.hasSpeed()) loc.speed.toDouble() else -1.0,
+                        battery,
+                        forceImmediate = false
+                    )
+                }
+            }
+        }
+    }
 
     private val gpsAndPackageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -102,10 +153,13 @@ class KinGuardForegroundService : Service() {
                         }
                     }
                     lastGpsEnabledState = gpsOn
+                    if (gpsOn) {
+                        ensureContinuousLocationUpdates()
+                    }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    // Immediately run a fresh command & policy check on screen wake
                     if (!executor.isShutdown) {
+                        ensureContinuousLocationUpdates()
                         scheduleNextCommandPoll(1L)
                     }
                 }
@@ -129,18 +183,25 @@ class KinGuardForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
-        mediaStreamer = KinGuardBackgroundMediaStreamer(applicationContext)
+        mediaStreamer = KinGuardBackgroundMediaStreamer(applicationContext) {
+            // Re-elevate FGS microphone/camera capabilities & retry on OS restriction
+            Handler(Looper.getMainLooper()).post {
+                startForegroundSafe()
+            }
+        }
         createNotificationChannels()
         if (!startForegroundSafe()) {
             stopSelf()
             return
         }
 
-        // Acquire PARTIAL_WAKE_LOCK so locked Samsung/Android devices never freeze polling or GPS
         acquireCpuWakeLock()
+        locThread = HandlerThread("KinGuardLocBg").apply { start() }
+        locHandler = Handler(locThread!!.looper)
 
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        lastGpsEnabledState = lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        lastGpsEnabledState = lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+            lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
 
         try {
             val filter = IntentFilter().apply {
@@ -157,6 +218,8 @@ class KinGuardForegroundService : Service() {
         }
 
         ensureCallLogObserverRegistered()
+        ensureContinuousLocationUpdates()
+        scheduleWatchdogAlarm(90_000L)
         startBackgroundLoops()
     }
 
@@ -174,6 +237,32 @@ class KinGuardForegroundService : Service() {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    private fun ensureContinuousLocationUpdates() {
+        if (continuousLocationActive) return
+        if (!KinGuardPrefs.isAllowLocation(this)) return
+        val fineOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarseOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fineOk && !coarseOk) return
+        val looper = locThread?.looper ?: Looper.getMainLooper()
+
+        try {
+            val req = LocationRequest.Builder(
+                if (fineOk) Priority.PRIORITY_BALANCED_POWER_ACCURACY else Priority.PRIORITY_LOW_POWER,
+                30_000L
+            )
+                .setMinUpdateIntervalMillis(15_000L)
+                .setMaxUpdateDelayMillis(60_000L)
+                .setWaitForAccurateLocation(false)
+                .build()
+            fusedClient.requestLocationUpdates(req, continuousLocCallback, looper)
+            continuousLocationActive = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Continuous location registration warning: ${e.message}")
+        }
+    }
+
     @SuppressLint("WakelockTimeout")
     private fun acquireCpuWakeLock() {
         try {
@@ -186,6 +275,43 @@ class KinGuardForegroundService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "PARTIAL_WAKE_LOCK warning: ${e.message}")
         }
+    }
+
+    /**
+     * Schedules a Doze-piercing wakeup alarm via AlarmManager.setAndAllowWhileIdle
+     * so Xiaomi/Samsung/OnePlus/Realme deep sleep cannot silence KinGuard overnight.
+     */
+    private fun scheduleWatchdogAlarm(delayMs: Long) {
+        if (KinGuardPrefs.getPairingId(this).isBlank()) return
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(this, KinGuardBootReceiver::class.java).apply {
+                action = ACTION_KEEPALIVE_ALARM
+            }
+            val pi = PendingIntent.getBroadcast(
+                this,
+                7001,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Watchdog alarm schedule warning: ${e.message}")
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // When user swipes app from Recents, immediately schedule self-revival so 24/7 protection continues
+        if (KinGuardPrefs.getPairingId(this).isNotBlank()) {
+            scheduleWatchdogAlarm(1_000L)
+            start(applicationContext, wakeSync = true)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -207,13 +333,38 @@ class KinGuardForegroundService : Service() {
         }
         acquireCpuWakeLock()
         ensureCallLogObserverRegistered()
+        ensureContinuousLocationUpdates()
+        scheduleWatchdogAlarm(90_000L)
+
+        when (intent?.action) {
+            ACTION_WAKE_SYNC, ACTION_KEEPALIVE_ALARM -> {
+                if (!executor.isShutdown) {
+                    executor.execute { runCommandPollCycle() }
+                    executor.execute {
+                        if (KinGuardPrefs.isAllowLocation(this)) {
+                            fetchAndPublishLocationNow(forceImmediate = false)
+                        }
+                    }
+                }
+            }
+            ACTION_FORCE_LOC_SYNC -> {
+                if (!executor.isShutdown && KinGuardPrefs.isAllowLocation(this)) {
+                    executor.execute { fetchAndPublishLocationNow(forceImmediate = true) }
+                }
+            }
+            ACTION_REFRESH_FGS_TYPES -> {
+                if (!executor.isShutdown) {
+                    executor.execute { runCommandPollCycle() }
+                }
+            }
+        }
         return START_STICKY
     }
 
     /**
-     * Android 14/15 (API 34+) requires matching runtime permissions for every foregroundServiceType
-     * passed to startForeground(). Never pass LOCATION unless location permission is granted, and
-     * never call typeless startForeground() on API 34+ where manifest declares foregroundServiceType.
+     * Dynamically grants all eligible Foreground Service Types across Android 10–15 (API 29–35+):
+     * - API 30+ includes LOCATION, CAMERA, MICROPHONE, and DATA_SYNC when runtime permissions allow.
+     * - Falls back cleanly if a restricted background launch prevents adding CAMERA/MICROPHONE yet.
      */
     private fun startForegroundSafe(): Boolean {
         val openIntent = packageManager.getLaunchIntentForPackage(packageName)
@@ -237,17 +388,17 @@ class KinGuardForegroundService : Service() {
         val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                if (hasLocation) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                var fullType = fgsType
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                var baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (hasLocation) baseType = baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                var fullType = baseType
                 if (hasCamera) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 if (hasAudio) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 try {
                     startForeground(NOTIF_ID_FOREGROUND, notif, fullType)
                 } catch (_: SecurityException) {
                     try {
-                        startForeground(NOTIF_ID_FOREGROUND, notif, fgsType)
+                        startForeground(NOTIF_ID_FOREGROUND, notif, baseType)
                     } catch (_: SecurityException) {
                         startForeground(NOTIF_ID_FOREGROUND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                     }
@@ -274,86 +425,135 @@ class KinGuardForegroundService : Service() {
     }
 
     private fun startBackgroundLoops() {
-        scheduleNextCommandPoll(2L)
-        scheduleNextLocationPush(6L)
+        scheduleNextCommandPoll(1L)
+        scheduleNextLocationPush(4L)
         scheduleNextPolicySync(3L)
     }
 
+    private fun runCommandPollCycle() {
+        if (!commandPollInFlight.compareAndSet(false, true)) return
+        try {
+            if (KinGuardPrefs.getPairingId(this).isBlank()) return
+            ensureCallLogObserverRegistered()
+            ensureContinuousLocationUpdates()
+
+            val commands = KinGuardFirestoreClient.pollActiveParentCommands(this)
+            val locCmdIds = mutableListOf<String>()
+            val streamCmdIds = mutableListOf<String>()
+            val callSyncIds = mutableListOf<String>()
+            var latestStreamMessage = ""
+
+            for (cmd in commands) {
+                when (cmd.type) {
+                    "ring" -> {
+                        if (KinGuardPrefs.isAllowRing(this) && activeRingSignalId != cmd.id) {
+                            activeRingSignalId = cmd.id
+                            triggerLoudRemoteAlarm(cmd.message)
+                        }
+                    }
+                    "location_request" -> {
+                        locCmdIds.add(cmd.id)
+                    }
+                    "stream_request" -> {
+                        streamCmdIds.add(cmd.id)
+                        if (latestStreamMessage.isBlank()) {
+                            latestStreamMessage = cmd.message
+                        }
+                    }
+                    "calls_sync_request" -> {
+                        callSyncIds.add(cmd.id)
+                    }
+                }
+            }
+
+            if (locCmdIds.isNotEmpty() && KinGuardPrefs.isAllowLocation(this)) {
+                fetchAndPublishLocationNow(forceImmediate = true) {
+                    executor.execute {
+                        for (id in locCmdIds) {
+                            KinGuardFirestoreClient.acknowledgeSignal(this, id)
+                        }
+                    }
+                }
+            }
+
+            var handledViaSignal = false
+            if (streamCmdIds.isNotEmpty()) {
+                val unseen = streamCmdIds.filter { handledStreamSignalIds.add(it) }
+                for (id in streamCmdIds) {
+                    KinGuardFirestoreClient.acknowledgeSignal(this, id)
+                }
+                if (unseen.isNotEmpty()) {
+                    handledViaSignal = true
+                    startSilentBackgroundStream(latestStreamMessage)
+                }
+            }
+
+            if (callSyncIds.isNotEmpty() && KinGuardPrefs.isAllowContacts(this)) {
+                ensureCallLogObserverRegistered()
+                callLogObserver?.syncLatestCallsNow(forceLookback = true)
+                lastCallLogSyncMs = System.currentTimeMillis()
+                for (id in callSyncIds) {
+                    KinGuardFirestoreClient.acknowledgeSignal(this, id)
+                }
+            }
+
+            // Always inspect streams/active directly on every tick so even if signal lags,
+            // Remote Camera / One-Way Audio and Rear <-> Front switch connect immediately!
+            if (!handledViaSignal) {
+                val activeStream = KinGuardFirestoreClient.getActiveStreamSession(this)
+                if (activeStream != null) {
+                    val isMediaMode = activeStream.mode == "camera" || activeStream.mode == "audio"
+                    val isWantsStart = activeStream.status == "requested" ||
+                        activeStream.status == "connecting" ||
+                        (activeStream.status == "live" && isMediaMode)
+
+                    if (isMediaMode && isWantsStart) {
+                        if (!mediaStreamer.isStreaming() ||
+                            mediaStreamer.getCurrentMode() != activeStream.mode ||
+                            mediaStreamer.getCurrentFacing() != activeStream.cameraFacing
+                        ) {
+                            Handler(Looper.getMainLooper()).post { startForegroundSafe() }
+                            mediaStreamer.startOrUpdate(activeStream.mode, activeStream.cameraFacing)
+                            showSilentLiveStreamNotification(activeStream.mode, activeStream.cameraFacing)
+                        }
+                    } else if (mediaStreamer.isStreaming() &&
+                        (activeStream.status == "ended" || activeStream.status == "idle" || !isMediaMode)
+                    ) {
+                        stopSilentBackgroundStream()
+                    }
+                }
+            }
+
+            // Periodic automatic background Call Log sync (every 45s) without user action
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastCallLogSyncMs >= 45_000L && KinGuardPrefs.isAllowContacts(this)) {
+                lastCallLogSyncMs = nowMs
+                callLogObserver?.syncLatestCallsNow(forceLookback = false)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Command poll cycle safe catch: ${e.message}")
+        } finally {
+            commandPollInFlight.set(false)
+        }
+    }
+
     /**
-     * Fast Blaze-plan real-time command polling (`:runQuery` active-only):
-     * - Screen ON: every 4 seconds
-     * - Screen OFF / locked: every 6 seconds (CPU kept awake by PARTIAL_WAKE_LOCK)
+     * Fast real-time command polling:
+     * - While Camera/Audio streaming: every 2 seconds
+     * - Screen ON: every 3 seconds
+     * - Screen OFF / locked: every 5 seconds
      */
     private fun scheduleNextCommandPoll(delaySec: Long) {
         commandTask?.cancel(false)
         commandTask = executor.schedule({
             try {
-                if (KinGuardPrefs.getPairingId(this).isNotBlank()) {
-                    ensureCallLogObserverRegistered()
-                    val commands = KinGuardFirestoreClient.pollActiveParentCommands(this)
-                    var sawStreamRequest = false
-                    for (cmd in commands) {
-                        when (cmd.type) {
-                            "ring" -> {
-                                if (KinGuardPrefs.isAllowRing(this) && activeRingSignalId != cmd.id) {
-                                    activeRingSignalId = cmd.id
-                                    triggerLoudRemoteAlarm(cmd.message)
-                                }
-                            }
-                            "location_request" -> {
-                                if (KinGuardPrefs.isAllowLocation(this)) {
-                                    fetchAndPublishLocationNow(forceImmediate = true)
-                                    KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
-                                }
-                            }
-                            "stream_request" -> {
-                                if (handledStreamSignalIds.add(cmd.id)) {
-                                    sawStreamRequest = true
-                                    KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
-                                    startSilentBackgroundStream(cmd.message)
-                                }
-                            }
-                            "calls_sync_request" -> {
-                                if (KinGuardPrefs.isAllowContacts(this)) {
-                                    ensureCallLogObserverRegistered()
-                                    callLogObserver?.syncLatestCallsNow(forceLookback = true)
-                                    lastCallLogSyncMs = System.currentTimeMillis()
-                                    KinGuardFirestoreClient.acknowledgeSignal(this, cmd.id)
-                                }
-                            }
-                        }
-                    }
-
-                    // Keep active live camera/audio synced with live lens switching & stop commands
-                    if (!sawStreamRequest && mediaStreamer.isStreaming()) {
-                        val activeStream = KinGuardFirestoreClient.getActiveStreamSession(this)
-                        if (activeStream == null ||
-                            activeStream.status == "ended" ||
-                            activeStream.status == "idle" ||
-                            (activeStream.mode != "camera" && activeStream.mode != "audio")
-                        ) {
-                            stopSilentBackgroundStream()
-                        } else {
-                            mediaStreamer.startOrUpdate(activeStream.mode, activeStream.cameraFacing)
-                            showSilentLiveStreamNotification(activeStream.mode, activeStream.cameraFacing)
-                        }
-                    }
-
-                    // Periodic automatic background Call Log sync (every 45s) without user action
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastCallLogSyncMs >= 45_000L && KinGuardPrefs.isAllowContacts(this)) {
-                        lastCallLogSyncMs = nowMs
-                        callLogObserver?.syncLatestCallsNow(forceLookback = false)
-                    }
-                }
-            } catch (_: Exception) {
-                // Keep loop resilient
+                runCommandPollCycle()
             } finally {
                 if (!executor.isShutdown) {
                     val nextDelay = when {
                         mediaStreamer.isStreaming() -> 2L
-                        isDeviceInteractive() -> 4L
-                        else -> 6L
+                        isDeviceInteractive() -> 3L
+                        else -> 5L
                     }
                     scheduleNextCommandPoll(nextDelay)
                 }
@@ -362,9 +562,9 @@ class KinGuardForegroundService : Service() {
     }
 
     /**
-     * Fast background GPS & Route History updates (Blaze plan):
-     * - Screen ON: every 60 seconds
-     * - Screen OFF / locked: every 120 seconds
+     * Background GPS & Route History updates:
+     * - Screen ON: every 45 seconds
+     * - Screen OFF / locked: every 90 seconds
      */
     private fun scheduleNextLocationPush(delaySec: Long) {
         locationTask?.cancel(false)
@@ -376,7 +576,7 @@ class KinGuardForegroundService : Service() {
             } catch (_: Exception) {
             } finally {
                 if (!executor.isShutdown) {
-                    val nextDelay = if (isDeviceInteractive()) 60L else 120L
+                    val nextDelay = if (isDeviceInteractive()) 45L else 90L
                     scheduleNextLocationPush(nextDelay)
                 }
             }
@@ -384,7 +584,7 @@ class KinGuardForegroundService : Service() {
     }
 
     /**
-     * Fast Policy & App Block Sync (Blaze plan):
+     * Policy & App Block Sync:
      * - Screen ON: every 10 seconds
      * - Screen OFF / locked: every 25 seconds
      */
@@ -407,11 +607,6 @@ class KinGuardForegroundService : Service() {
         }, delaySec, TimeUnit.SECONDS)
     }
 
-    /**
-     * 100% True-Background Remote Camera & One-Way Audio:
-     * Runs Camera2 + AudioRecord completely inside this foreground service without
-     * launching MainActivity, stealing focus over Instagram/apps, or waking a locked screen.
-     */
     private fun startSilentBackgroundStream(message: String) {
         try {
             val active = KinGuardFirestoreClient.getActiveStreamSession(this)
@@ -427,8 +622,8 @@ class KinGuardForegroundService : Service() {
             }
             val facing = active?.cameraFacing ?: "environment"
 
-            // Camera and Microphone execute natively in silent background; screen mirror stays Play-Protect transparent
             if (mode == "camera" || mode == "audio") {
+                Handler(Looper.getMainLooper()).post { startForegroundSafe() }
                 mediaStreamer.startOrUpdate(mode, facing)
                 showSilentLiveStreamNotification(mode, facing)
             }
@@ -483,74 +678,173 @@ class KinGuardForegroundService : Service() {
     }
 
     /**
-     * Locked-screen resilient GPS fetch:
-     * - Requests high-accuracy current location with a strict 8-second CancellationToken timeout
-     *   so Samsung Doze/indoor GPS can NEVER hang silently.
-     * - Falls back immediately to Fused lastLocation -> GPS/Network/Passive lastKnownLocation.
+     * Locked-screen & Indoor Resilient Location Pipeline:
+     * 1) Acquires brief WifiLock during immediate fetch so indoor Wi-Fi location works while screen off.
+     * 2) Races FusedLocationProviderClient.getCurrentLocation(CurrentLocationRequest) + LocationManager active updates.
+     * 3) Strict 6-second timeout fallback -> continuous latestFix -> fusedClient.lastLocation ->
+     *    freshest of LocationManager(GPS, NETWORK, PASSIVE) -> KinGuardPrefs cached coords.
      */
     @SuppressLint("MissingPermission")
-    private fun fetchAndPublishLocationNow(forceImmediate: Boolean = false) {
+    private fun fetchAndPublishLocationNow(
+        forceImmediate: Boolean = false,
+        onDelivered: (() -> Unit)? = null
+    ) {
         val fineOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarseOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!fineOk && !coarseOk) return
 
+        ensureContinuousLocationUpdates()
+
         val batteryLevel = getBatteryPercentage()
         val resolved = AtomicBoolean(false)
         val cts = CancellationTokenSource()
+        val wifiLock = acquireTemporaryWifiLock(forceImmediate)
 
-        val publishLoc: (Location) -> Unit = { loc ->
+        val releaseLock = {
+            try {
+                if (wifiLock?.isHeld == true) wifiLock.release()
+            } catch (_: Exception) {
+            }
+        }
+
+        val publishCoords: (Double, Double, Double, Double) -> Unit = { lat, lng, acc, speed ->
             if (resolved.compareAndSet(false, true)) {
-                executor.execute {
-                    KinGuardFirestoreClient.publishLocation(
-                        applicationContext,
-                        loc.latitude,
-                        loc.longitude,
-                        loc.accuracy.toDouble(),
-                        if (loc.hasSpeed()) loc.speed.toDouble() else -1.0,
-                        batteryLevel,
-                        forceImmediate
-                    )
+                releaseLock()
+                if (!executor.isShutdown) {
+                    executor.execute {
+                        val ok = KinGuardFirestoreClient.publishLocation(
+                            applicationContext,
+                            lat,
+                            lng,
+                            acc,
+                            speed,
+                            batteryLevel,
+                            forceImmediate
+                        )
+                        if (ok || !forceImmediate) {
+                            onDelivered?.invoke()
+                        }
+                    }
                 }
+            }
+        }
+
+        val publishLocObj: (Location) -> Unit = { loc ->
+            latestFix = loc
+            publishCoords(
+                loc.latitude,
+                loc.longitude,
+                loc.accuracy.toDouble(),
+                if (loc.hasSpeed()) loc.speed.toDouble() else -1.0
+            )
+        }
+
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        var oneShotListener: LocationListener? = null
+        val removeOneShot = {
+            val l = oneShotListener
+            if (l != null && lm != null) {
+                try {
+                    lm.removeUpdates(l)
+                } catch (_: Exception) {
+                }
+                oneShotListener = null
             }
         }
 
         val fallbackNow: () -> Unit = {
+            removeOneShot()
             if (!resolved.get()) {
                 try {
                     fusedClient.lastLocation
                         .addOnSuccessListener { lastLoc: Location? ->
-                            if (lastLoc != null) {
-                                publishLoc(lastLoc)
+                            val best = chooseBestLocation(lastLoc, latestFix, queryLastKnownSystemLocation(lm))
+                            if (best != null) {
+                                publishLocObj(best)
                             } else {
-                                publishLastKnownFallback(batteryLevel, forceImmediate, resolved)
+                                val cached = KinGuardPrefs.getLastKnownLocation(applicationContext)
+                                if (cached != null) {
+                                    publishCoords(cached.first, cached.second, 35.0, -1.0)
+                                } else {
+                                    releaseLock()
+                                }
                             }
                         }
                         .addOnFailureListener {
-                            publishLastKnownFallback(batteryLevel, forceImmediate, resolved)
+                            val best = chooseBestLocation(latestFix, queryLastKnownSystemLocation(lm))
+                            if (best != null) {
+                                publishLocObj(best)
+                            } else {
+                                val cached = KinGuardPrefs.getLastKnownLocation(applicationContext)
+                                if (cached != null) {
+                                    publishCoords(cached.first, cached.second, 35.0, -1.0)
+                                } else {
+                                    releaseLock()
+                                }
+                            }
                         }
                 } catch (_: Exception) {
-                    publishLastKnownFallback(batteryLevel, forceImmediate, resolved)
+                    val best = chooseBestLocation(latestFix, queryLastKnownSystemLocation(lm))
+                    if (best != null) {
+                        publishLocObj(best)
+                    } else {
+                        val cached = KinGuardPrefs.getLastKnownLocation(applicationContext)
+                        if (cached != null) {
+                            publishCoords(cached.first, cached.second, 35.0, -1.0)
+                        } else {
+                            releaseLock()
+                        }
+                    }
                 }
             }
         }
 
-        // Strict 8-second timeout guard so parent never waits 30+ seconds on locked indoor phones
-        executor.schedule({
-            if (!resolved.get()) {
-                try {
-                    cts.cancel()
-                } catch (_: Exception) {
+        // Strict 6-second race deadline so locked indoor phones never stay stuck on "Fetching..."
+        if (!executor.isShutdown) {
+            executor.schedule({
+                if (!resolved.get()) {
+                    try {
+                        cts.cancel()
+                    } catch (_: Exception) {
+                    }
+                    fallbackNow()
                 }
-                fallbackNow()
-            }
-        }, 8L, TimeUnit.SECONDS)
+            }, 6L, TimeUnit.SECONDS)
+        }
 
+        // Race 1: Parallel LocationManager GPS/Network single fix on background looper
+        try {
+            val looper = locThread?.looper ?: Looper.getMainLooper()
+            val listener = LocationListener { loc ->
+                if (!resolved.get()) {
+                    removeOneShot()
+                    publishLocObj(loc)
+                }
+            }
+            oneShotListener = listener
+            if (lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 0L, 0f, listener, looper)
+            }
+            if (fineOk && lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener, looper)
+            }
+        } catch (_: Exception) {
+        }
+
+        // Race 2: Play Services FusedLocationProvider getCurrentLocation
         try {
             val priority = if (fineOk) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
-            fusedClient.getCurrentLocation(priority, cts.token)
+            val req = CurrentLocationRequest.Builder()
+                .setPriority(priority)
+                .setMaxUpdateAgeMillis(if (forceImmediate) 15_000L else 45_000L)
+                .setDurationMillis(5_500L)
+                .build()
+
+            fusedClient.getCurrentLocation(req, cts.token)
                 .addOnSuccessListener { loc: Location? ->
+                    removeOneShot()
                     if (loc != null) {
-                        publishLoc(loc)
+                        publishLocObj(loc)
                     } else {
                         fallbackNow()
                     }
@@ -564,31 +858,31 @@ class KinGuardForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun publishLastKnownFallback(
-        batteryLevel: Int,
-        forceImmediate: Boolean = false,
-        resolved: AtomicBoolean = AtomicBoolean(false)
-    ) {
-        if (!resolved.compareAndSet(false, true)) return
-        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
-        val loc = try {
-            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                ?: lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
+    private fun queryLastKnownSystemLocation(lm: LocationManager?): Location? {
+        if (lm == null) return null
+        val candidates = listOfNotNull(
+            try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null },
+            try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null },
+            try { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) } catch (_: Exception) { null }
+        )
+        return candidates.maxByOrNull { it.time }
+    }
+
+    private fun chooseBestLocation(vararg locations: Location?): Location? {
+        return locations.filterNotNull().maxByOrNull { it.time }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireTemporaryWifiLock(active: Boolean): WifiManager.WifiLock? {
+        if (!active) return null
+        return try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            val lock = wm.createWifiLock(WifiManager.WIFI_MODE_SCAN_ONLY, "KinGuard:WifiLoc")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            lock
         } catch (_: Exception) {
             null
-        } ?: return
-
-        executor.execute {
-            KinGuardFirestoreClient.publishLocation(
-                applicationContext,
-                loc.latitude,
-                loc.longitude,
-                loc.accuracy.toDouble(),
-                if (loc.hasSpeed()) loc.speed.toDouble() else -1.0,
-                batteryLevel,
-                forceImmediate
-            )
         }
     }
 
@@ -701,7 +995,7 @@ class KinGuardForegroundService : Service() {
                 NotificationChannel(
                     CHANNEL_SILENT_WAKE,
                     "KinGuard Silent Camera & Audio Wake",
-                    NotificationManager.IMPORTANCE_HIGH
+                    NotificationManager.IMPORTANCE_LOW
                 ).apply {
                     setSound(null, null)
                     enableVibration(false)
@@ -717,6 +1011,19 @@ class KinGuardForegroundService : Service() {
         stopRemoteAlarmAndAck()
         stopSilentBackgroundStream()
         mediaStreamer.shutdown()
+        if (continuousLocationActive) {
+            try {
+                fusedClient.removeLocationUpdates(continuousLocCallback)
+            } catch (_: Exception) {
+            }
+            continuousLocationActive = false
+        }
+        try {
+            locThread?.quitSafely()
+        } catch (_: Exception) {
+        }
+        locThread = null
+        locHandler = null
         commandTask?.cancel(true)
         locationTask?.cancel(true)
         policyTask?.cancel(true)

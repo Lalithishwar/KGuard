@@ -161,6 +161,22 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     assert.ok(fsClientKt.includes('if (code == 429)'), 'Firestore REST client must enforce 429 quota backoff');
     assert.ok(fsClientKt.includes('shouldPublishLiveTelemetry'), 'Background GPS must skip redundant stationary writes');
     assert.ok(fsClientKt.includes('uploadStreamMediaPacket'), 'Client must support rolling background media relay');
+    assert.ok(fsClientKt.includes('forceRefresh'), 'Firestore client must auto-refresh expired ID tokens on 401');
+
+    const streamerKt = fs.readFileSync(path.join(pkgDir, 'KinGuardBackgroundMediaStreamer.kt'), 'utf8');
+    assert.ok(streamerKt.includes('getOutputSizes'), 'Camera2 must query supported hardware YUV sizes');
+    assert.ok(streamerKt.includes('restartCameraWithCooldown'), 'Camera switch must wait HAL cooldown before opening opposite lens');
+    assert.ok(streamerKt.includes('VOICE_RECOGNITION'), 'AudioRecord must prioritize far-field VOICE_RECOGNITION source');
+
+    const mainKt = fs.readFileSync(path.join(pkgDir, 'MainActivity.kt'), 'utf8');
+    assert.ok(mainKt.includes('pendingBgLocationFollowup'), 'MainActivity must chain ACCESS_BACKGROUND_LOCATION once fine location is granted');
+
+    assert.ok(manifest.includes('ACTION_KEEPALIVE_ALARM'), 'Manifest must register keepalive watchdog alarm');
+    assert.ok(manifest.includes('QUICKBOOT_POWERON'), 'Manifest must listen for OEM quickboot broadcasts');
+    assert.ok(fgsKt.includes('onTaskRemoved'), 'FGS must schedule immediate revival when swiped from recents');
+    assert.ok(fgsKt.includes('LocationManager'), 'FGS must combine FusedLocation with Android LocationManager GPS/Network fallback');
+    assert.ok(bridgeKt.includes('triggerImmediateLocationSync'), 'Native bridge must allow immediate location wake');
+    assert.ok(bridgeKt.includes('triggerImmediateStreamCheck'), 'Native bridge must allow immediate stream wake');
 
     // Regression guard: nullable NotificationManager (as? NotificationManager) must use safe calls
     assert.equal(fgsKt.includes('nm.notify('), false, 'Must use nm?.notify(...) on nullable NotificationManager');

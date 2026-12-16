@@ -13,7 +13,10 @@ import {
 import { endLiveStream, updateLiveStreamSignaling } from '../lib/syncService';
 import {
   consumePendingAutoStreamWake,
+  getNativePermissionsStatus,
   isNativeAndroidApk,
+  requestNativeRuntimePermissions,
+  triggerNativeStreamCheck,
 } from '../lib/nativeAndroidBridge';
 
 interface ChildLiveStreamBannerProps {
@@ -261,6 +264,8 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
       isNativeAndroidApk() && (activeStream.mode === 'camera' || activeStream.mode === 'audio');
 
     if (handledByNativeBgService) {
+      cleanup();
+      triggerNativeStreamCheck();
       return;
     }
 
@@ -345,6 +350,16 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
     onStatusToast('Live stream stopped.');
   };
 
+  const handledByNativeBgService =
+    isNativeAndroidApk() && (activeStream.mode === 'camera' || activeStream.mode === 'audio');
+  const nativePerms = handledByNativeBgService ? getNativePermissionsStatus() : null;
+  const missingNativeMediaPerm = Boolean(
+    handledByNativeBgService &&
+      nativePerms &&
+      ((activeStream.mode === 'camera' && (!nativePerms.camera || !nativePerms.audio)) ||
+        (activeStream.mode === 'audio' && !nativePerms.audio))
+  );
+
   const isLive = isStreamingLocally || activeStream.status === 'live';
 
   return (
@@ -367,6 +382,10 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
             <p className={`text-sm font-bold ${isLive ? 'text-[#991B1B]' : 'text-[#92400E]'}`}>
               {isLive
                 ? `LIVE: Sharing ${modeLabel} with ${parentLabel}`
+                : handledByNativeBgService
+                ? missingNativeMediaPerm
+                  ? `One-time ${activeStream.mode === 'camera' ? 'Camera & Mic' : 'Mic'} permission needed`
+                  : `Auto-connecting ${modeLabel} in background…`
                 : starting
                 ? `Connecting ${modeLabel} to ${parentLabel}…`
                 : `${parentLabel} requested ${modeLabel}`}
@@ -374,6 +393,10 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
             <p className={`text-xs mt-0.5 ${isLive ? 'text-[#B91C1C]' : 'text-[#B45309]'}`}>
               {isLive
                 ? 'Transparent Play Protect banner is always visible while live. Tap Stop anytime.'
+                : handledByNativeBgService
+                ? missingNativeMediaPerm
+                  ? 'Grant camera & microphone permission once so future parent safety checks connect automatically.'
+                  : 'Running automatically using your one-time permission — no approval tap needed.'
                 : activeStream.mode === 'screen'
                 ? 'Android requires a quick tap to start encrypted screen mirroring.'
                 : 'Auto-connecting using one-time family camera/mic permission with visible LIVE indicator.'}
@@ -382,7 +405,32 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {!isLive ? (
+          {handledByNativeBgService ? (
+            <>
+              {missingNativeMediaPerm && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestNativeRuntimePermissions();
+                    onStatusToast('Requested one-time Camera & Microphone permission.');
+                    window.setTimeout(() => triggerNativeStreamCheck(), 1500);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0A5757] cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  Grant One-Time Permission
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleDeclineOrStop()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#DC2626] text-white text-xs font-bold hover:bg-[#B91C1C] cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Stop Live Stream
+              </button>
+            </>
+          ) : !isLive ? (
             <>
               <button
                 type="button"
@@ -391,7 +439,11 @@ export const ChildLiveStreamBanner: React.FC<ChildLiveStreamBannerProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0D6E6E] text-white text-xs font-semibold hover:bg-[#0A5757] disabled:opacity-50 cursor-pointer"
               >
                 <ShieldCheck className="w-4 h-4" />
-                {starting ? 'Connecting…' : 'Start Live'}
+                {starting
+                  ? 'Connecting…'
+                  : activeStream.mode === 'screen'
+                  ? 'Start Screen Mirror'
+                  : 'Start Live'}
               </button>
               <button
                 type="button"

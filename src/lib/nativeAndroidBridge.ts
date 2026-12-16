@@ -72,6 +72,8 @@ export interface KinGuardNativeBridge {
   getNativePermissionsStatusJson?: () => string;
   openPermissionScreen?: (screen: NativePermissionScreen) => boolean;
   requestRuntimePermissions?: () => boolean;
+  triggerImmediateLocationSync?: () => boolean;
+  triggerImmediateStreamCheck?: () => boolean;
   onNativeNotification?: (callback: (payload: NativeNotificationPayload) => void) => () => void;
 }
 
@@ -255,6 +257,28 @@ export function requestNativeRuntimePermissions(): boolean {
   }
   try {
     return Boolean(window.KinGuardNative.requestRuntimePermissions());
+  } catch {
+    return false;
+  }
+}
+
+export function triggerNativeLocationSync(): boolean {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.triggerImmediateLocationSync) {
+    return false;
+  }
+  try {
+    return Boolean(window.KinGuardNative.triggerImmediateLocationSync());
+  } catch {
+    return false;
+  }
+}
+
+export function triggerNativeStreamCheck(): boolean {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.triggerImmediateStreamCheck) {
+    return false;
+  }
+  try {
+    return Boolean(window.KinGuardNative.triggerImmediateStreamCheck());
   } catch {
     return false;
   }

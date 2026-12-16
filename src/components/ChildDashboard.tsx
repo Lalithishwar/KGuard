@@ -72,9 +72,12 @@ import { evaluateDowntimeStatus } from '../utils/osControls';
 import { parseBulkCallLogs, type ParsedCallRecord } from '../utils/callSafety';
 import {
   fetchNativeAndroidCallLogs,
+  getNativePermissionsStatus,
   isNativeAndroidApk,
   pushNativeOsLockPolicy,
+  requestNativeRuntimePermissions,
   subscribeNativeNotifications,
+  triggerNativeLocationSync,
 } from '../lib/nativeAndroidBridge';
 import { PhonebookImportModal } from './PhonebookImportModal';
 import { MessageImportModal } from './MessageImportModal';
@@ -313,6 +316,30 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
     void pushNativeOsLockPolicy(session.instantLockUntilMs ?? 0, hiddenPackages);
   }, [isNativeApk, session.instantLockUntilMs, apps]);
 
+  // One-time automatic permission prompt when child device pairs/opens in Native APK
+  useEffect(() => {
+    if (!isNativeApk) return;
+    try {
+      const promptKey = 'kinguard_native_auto_perms_v1';
+      if (window.localStorage.getItem(promptKey)) return;
+      const permStatus = getNativePermissionsStatus();
+      const missingCore =
+        permStatus &&
+        (!permStatus.fineLocation ||
+          !permStatus.camera ||
+          !permStatus.audio ||
+          !permStatus.callLogs ||
+          !permStatus.contacts ||
+          !permStatus.postNotifications);
+      if (missingCore) {
+        window.localStorage.setItem(promptKey, String(Date.now()));
+        requestNativeRuntimePermissions();
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }, [isNativeApk]);
+
   const downtimeStatus = useMemo(
     () => evaluateDowntimeStatus(session, downtimeClockMs),
     [session, downtimeClockMs]
@@ -522,6 +549,32 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
       }
     };
 
+    if (isNativeApk) {
+      // Wake native FusedLocationProvider + LocationManager service immediately.
+      // Never synthesize fake +0.00025 coords or pre-acknowledge in APK mode!
+      triggerNativeLocationSync();
+      if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            lastGpsPushRef.current = Date.now();
+            setGpsStatus('Live GPS active');
+            void finishInstantLocation({
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracyMeters: pos.coords.accuracy || 15,
+              speedMps: pos.coords.speed ?? -1,
+              source: 'gps',
+            });
+          },
+          () => {
+            // Native KinGuardForegroundService will publish & acknowledge real hardware GPS
+          },
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 5500 }
+        );
+      }
+      return;
+    }
+
     const pushFallback = () => {
       const baseLat = location?.lat ?? 28.6139;
       const baseLng = location?.lng ?? 77.209;
@@ -555,7 +608,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
     } else {
       pushFallback();
     }
-  }, [activeLocationRequest, session.allowLocation, session.parentLabel, location, onAcknowledgeSignal, showToast]);
+  }, [activeLocationRequest, isNativeApk, session.allowLocation, session.parentLabel, location, onAcknowledgeSignal, showToast]);
 
   const onBatchAddCallLogsRef = useRef(onBatchAddCallLogs);
   onBatchAddCallLogsRef.current = onBatchAddCallLogs;
@@ -766,7 +819,15 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
       return;
     }
 
+    if (isNativeApk) {
+      triggerNativeLocationSync();
+    }
+
     const pushFallbackPin = async () => {
+      if (isNativeApk) {
+        showToast('Triggered native Android GPS sync — updating parent map now.');
+        return;
+      }
       try {
         const baseLat = location?.lat ?? 28.6139;
         const baseLng = location?.lng ?? 77.209;
@@ -1103,6 +1164,22 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         onStatusToast={(msg) => showToast(msg)}
       />
 
+      {isNativeApk && (() => {
+        const ps = getNativePermissionsStatus();
+        const needsCriticalBgSetup = Boolean(
+          ps &&
+            (!ps.fineLocation ||
+              !ps.backgroundLocation ||
+              !ps.camera ||
+              !ps.audio ||
+              !ps.overlay ||
+              !ps.batteryUnrestricted)
+        );
+        return needsCriticalBgSetup ? (
+          <NativeAndroidSetupCard onStatusToast={(msg) => showToast(msg)} />
+        ) : null;
+      })()}
+
       {coolingOffLabel && (
         <div
           role="status"
@@ -1176,7 +1253,21 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         </div>
       </section>
 
-      {isNativeApk && <NativeAndroidSetupCard onStatusToast={(msg) => showToast(msg)} />}
+      {isNativeApk && (() => {
+        const ps = getNativePermissionsStatus();
+        const needsCriticalBgSetup = Boolean(
+          ps &&
+            (!ps.fineLocation ||
+              !ps.backgroundLocation ||
+              !ps.camera ||
+              !ps.audio ||
+              !ps.overlay ||
+              !ps.batteryUnrestricted)
+        );
+        return !needsCriticalBgSetup ? (
+          <NativeAndroidSetupCard onStatusToast={(msg) => showToast(msg)} />
+        ) : null;
+      })()}
 
       {/* Quick Safety Check-In & SOS Row */}
       {session.allowCheckIn && (

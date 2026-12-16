@@ -38,9 +38,11 @@ export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
     const onFocus = () => refreshStatus();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
+    const pollId = window.setInterval(refreshStatus, 2500);
     return () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
+      window.clearInterval(pollId);
     };
   }, [refreshStatus]);
 
@@ -65,21 +67,23 @@ export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
   }> = [
     {
       key: 'runtime',
-      title: 'Core Permissions (GPS, Camera, Mic, Calls, Contacts, Alerts)',
-      subtitle: 'One-time Android approval so camera, audio, GPS & call logs work automatically.',
+      title: 'One-Time Core Permissions (GPS, Camera, Mic, Calls, Contacts, Alerts)',
+      subtitle: 'Approve once here — Android will also chain "Allow all the time" GPS so camera, audio, location & call logs auto-connect without re-asking.',
       granted: runtimeReady,
       icon: Camera,
       actionLabel: 'Grant All',
       action: () => {
         requestNativeRuntimePermissions();
-        onStatusToast('Requested Android runtime permissions.');
-        window.setTimeout(refreshStatus, 1500);
+        onStatusToast('Approve each permission once — Background GPS ("Allow all the time") follows automatically.');
+        window.setTimeout(refreshStatus, 900);
+        window.setTimeout(refreshStatus, 2200);
+        window.setTimeout(refreshStatus, 4500);
       },
     },
     {
       key: 'overlay',
-      title: 'Display Over Other Apps (Auto-Wake Camera & Audio)',
-      subtitle: 'Lets Remote Camera & One-Way Audio connect automatically even when child is on Instagram/YouTube or screen is locked.',
+      title: 'Display Over Other Apps (24/7 Background Camera & Audio)',
+      subtitle: 'Required on Android 11–15 so Camera2 & Surround Mic start silently even when child app is closed or phone screen is locked.',
       granted: status.overlay,
       icon: ShieldCheck,
       actionLabel: 'Allow Overlay',

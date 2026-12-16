@@ -28,19 +28,20 @@ object KinGuardFirestoreClient {
         "https://firestore.googleapis.com/v1/projects/${KinGuardPrefs.FIREBASE_PROJECT_ID}/databases/${KinGuardPrefs.FIREBASE_DATABASE_ID}/documents:commit"
 
     @Synchronized
-    fun getValidIdToken(context: Context): String? {
+    fun getValidIdToken(context: Context, forceRefresh: Boolean = false): String? {
         val cached = KinGuardPrefs.getIdToken(context)
         val expiresAt = KinGuardPrefs.getIdTokenExpiresAtMs(context)
-        if (cached.isNotBlank() && System.currentTimeMillis() < expiresAt) {
+        if (!forceRefresh && cached.isNotBlank() && System.currentTimeMillis() < expiresAt) {
             return cached
         }
         val refreshToken = KinGuardPrefs.getRefreshToken(context)
         if (refreshToken.isBlank()) {
             return cached.takeIf { it.isNotBlank() }
         }
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL("https://securetoken.googleapis.com/v1/token?key=${KinGuardPrefs.FIREBASE_API_KEY}")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 10000
@@ -64,6 +65,11 @@ object KinGuardFirestoreClient {
         } catch (e: Exception) {
             Log.w(TAG, "Token refresh warning: ${e.message}")
             cached.takeIf { it.isNotBlank() }
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -78,9 +84,11 @@ object KinGuardFirestoreClient {
         fields: JSONObject,
         serverTimestampFields: List<String>,
         updateMaskFields: List<String>? = null,
-        skipIfExists: Boolean = false
+        skipIfExists: Boolean = false,
+        allowRetryAuth: Boolean = true
     ): Boolean {
-        val token = getValidIdToken(context) ?: return false
+        val token = getValidIdToken(context, forceRefresh = false) ?: return false
+        var conn: HttpURLConnection? = null
         return try {
             val docName = "$DOC_BASE/$relativeDocPath"
             val writeObj = JSONObject()
@@ -109,7 +117,7 @@ object KinGuardFirestoreClient {
             }
 
             val payload = JSONObject().put("writes", JSONArray().put(writeObj))
-            val conn = (URL(COMMIT_URL).openConnection() as HttpURLConnection).apply {
+            conn = (URL(COMMIT_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 12000
                 readTimeout = 12000
@@ -119,6 +127,21 @@ object KinGuardFirestoreClient {
             }
             OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
             val code = conn.responseCode
+            if (code == 401 && allowRetryAuth) {
+                conn.disconnect()
+                conn = null
+                if (getValidIdToken(context, forceRefresh = true) != null) {
+                    return commitWrite(
+                        context,
+                        relativeDocPath,
+                        fields,
+                        serverTimestampFields,
+                        updateMaskFields,
+                        skipIfExists,
+                        allowRetryAuth = false
+                    )
+                }
+            }
             if (code == 429) {
                 KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
                 Log.w(TAG, "Firestore 429 brief backoff (30s) on commit $relativeDocPath")
@@ -133,20 +156,33 @@ object KinGuardFirestoreClient {
         } catch (e: Exception) {
             Log.w(TAG, "Commit error for $relativeDocPath: ${e.message}")
             false
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun httpGetJson(context: Context, fullUrl: String): JSONObject? {
+    private fun httpGetJson(context: Context, fullUrl: String, allowRetryAuth: Boolean = true): JSONObject? {
         if (KinGuardPrefs.isInQuotaBackoff(context)) return null
-        val token = getValidIdToken(context) ?: return null
+        val token = getValidIdToken(context, forceRefresh = false) ?: return null
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+            conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10000
                 readTimeout = 10000
                 setRequestProperty("Authorization", "Bearer $token")
             }
             val code = conn.responseCode
+            if (code == 401 && allowRetryAuth) {
+                conn.disconnect()
+                conn = null
+                if (getValidIdToken(context, forceRefresh = true) != null) {
+                    return httpGetJson(context, fullUrl, allowRetryAuth = false)
+                }
+            }
             if (code == 429) {
                 KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
                 Log.w(TAG, "Firestore 429 brief backoff (30s) on GET")
@@ -161,20 +197,31 @@ object KinGuardFirestoreClient {
         } catch (e: Exception) {
             Log.w(TAG, "GET error ($fullUrl): ${e.message}")
             null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
         }
     }
 
     /**
      * Executes a single-field Firestore REST `:runQuery` so idle polls never scan historical
-     * acknowledged signals (cuts signal polling reads by >95%).
+     * acknowledged signals. Retries automatically once on 401 expired token.
      */
-    private fun runStructuredQuery(context: Context, parentRelativePath: String, structuredQuery: JSONObject): JSONArray? {
+    private fun runStructuredQuery(
+        context: Context,
+        parentRelativePath: String,
+        structuredQuery: JSONObject,
+        allowRetryAuth: Boolean = true
+    ): JSONArray? {
         if (KinGuardPrefs.isInQuotaBackoff(context)) return null
-        val token = getValidIdToken(context) ?: return null
+        val token = getValidIdToken(context, forceRefresh = false) ?: return null
+        var conn: HttpURLConnection? = null
         return try {
             val queryUrl = "https://firestore.googleapis.com/v1/$DOC_BASE/$parentRelativePath:runQuery"
             val body = JSONObject().put("structuredQuery", structuredQuery).toString()
-            val conn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
+            conn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 10000
@@ -184,6 +231,13 @@ object KinGuardFirestoreClient {
             }
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
             val code = conn.responseCode
+            if (code == 401 && allowRetryAuth) {
+                conn.disconnect()
+                conn = null
+                if (getValidIdToken(context, forceRefresh = true) != null) {
+                    return runStructuredQuery(context, parentRelativePath, structuredQuery, allowRetryAuth = false)
+                }
+            }
             if (code == 429) {
                 KinGuardPrefs.setQuotaBackoffUntilMs(context, System.currentTimeMillis() + 30L * 1000L)
                 Log.w(TAG, "Firestore 429 brief backoff (30s) on :runQuery")
@@ -198,6 +252,11 @@ object KinGuardFirestoreClient {
         } catch (e: Exception) {
             Log.w(TAG, "runQuery error ($parentRelativePath): ${e.message}")
             null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -209,11 +268,11 @@ object KinGuardFirestoreClient {
         speedMps: Double,
         batteryLevel: Int,
         forceImmediate: Boolean = false
-    ) {
-        if (KinGuardPrefs.isInQuotaBackoff(context) && !forceImmediate) return
+    ): Boolean {
+        if (KinGuardPrefs.isInQuotaBackoff(context) && !forceImmediate) return false
         val pairingId = KinGuardPrefs.getPairingId(context)
         val childUid = KinGuardPrefs.getChildUid(context)
-        if (pairingId.isBlank() || childUid.isBlank() || !KinGuardPrefs.isAllowLocation(context)) return
+        if (pairingId.isBlank() || childUid.isBlank() || !KinGuardPrefs.isAllowLocation(context)) return false
 
         val safeLat = lat.coerceIn(-90.0, 90.0)
         val safeLng = lng.coerceIn(-180.0, 180.0)
@@ -228,6 +287,7 @@ object KinGuardFirestoreClient {
             forceImmediate = forceImmediate,
             nowMs = nowMs
         )
+        var liveWriteOk = true
         if (shouldWriteLive) {
             val liveFields = JSONObject()
                 .put("lat", dVal(safeLat))
@@ -237,10 +297,10 @@ object KinGuardFirestoreClient {
                 .put("source", sVal("gps"))
                 .put("updatedByUid", sVal(childUid))
 
-            commitWrite(context, "pairings/$pairingId/telemetry/live", liveFields, listOf("updatedAt"))
+            liveWriteOk = commitWrite(context, "pairings/$pairingId/telemetry/live", liveFields, listOf("updatedAt"))
         }
 
-        // Only update battery level on pairing doc when it actually changed by >= 2% (or forced)
+        // Update battery level on pairing doc when it changed by >= 2% (or forced)
         if (batteryLevel in 0..100) {
             val prevBat = KinGuardPrefs.getLastReportedBattery(context)
             if (forceImmediate || prevBat < 0 || kotlin.math.abs(batteryLevel - prevBat) >= 2) {
@@ -269,6 +329,7 @@ object KinGuardFirestoreClient {
                 .put("recordedAtMs", iVal(nowMs))
             commitWrite(context, "pairings/$pairingId/routePoints/$ptId", ptFields, listOf("createdAt"))
         }
+        return liveWriteOk
     }
 
     fun sendChildSignal(context: Context, type: String, message: String): Boolean {
@@ -305,11 +366,12 @@ object KinGuardFirestoreClient {
         )
     }
 
-    data class ActiveCommand(val id: String, val type: String, val message: String)
+    data class ActiveCommand(val id: String, val type: String, val message: String, val createTimeIso: String = "")
 
     /**
-     * Queries ONLY `status == "active"` signals (limit 5) using single-field `:runQuery`
-     * so historical acknowledged signals are never re-read on every background tick.
+     * Queries active signals with a high ceiling (limit 250) so accumulated unacknowledged
+     * child alerts can NEVER starve parent commands (`location_request`, `stream_request`,
+     * `ring`, `calls_sync_request`). Results are sorted newest-first in memory.
      */
     fun pollActiveParentCommands(context: Context): List<ActiveCommand> {
         val pairingId = KinGuardPrefs.getPairingId(context)
@@ -327,7 +389,7 @@ object KinGuardFirestoreClient {
                         .put("value", sVal("active"))
                 )
             )
-            .put("limit", 5)
+            .put("limit", 250)
 
         val rows = runStructuredQuery(context, "pairings/$pairingId", structuredQuery) ?: return emptyList()
         val result = mutableListOf<ActiveCommand>()
@@ -335,6 +397,7 @@ object KinGuardFirestoreClient {
             val doc = rows.optJSONObject(i)?.optJSONObject("document") ?: continue
             val name = doc.optString("name", "")
             val id = name.substringAfterLast("/")
+            val createTime = doc.optString("createTime", "")
             val fields = doc.optJSONObject("fields") ?: continue
             val status = fields.optJSONObject("status")?.optString("stringValue", "") ?: ""
             val senderRole = fields.optJSONObject("senderRole")?.optString("stringValue", "") ?: ""
@@ -343,13 +406,14 @@ object KinGuardFirestoreClient {
             if (status == "active" && senderRole == "parent" &&
                 (type == "ring" || type == "location_request" || type == "stream_request" || type == "calls_sync_request")
             ) {
-                result.add(ActiveCommand(id, type, message))
+                result.add(ActiveCommand(id, type, message, createTime))
             }
         }
+        result.sortByDescending { it.createTimeIso }
         return result
     }
 
-    data class ActiveStreamInfo(val mode: String, val status: String, val cameraFacing: String)
+    data class ActiveStreamInfo(val mode: String, val status: String, val cameraFacing: String, val updateTimeIso: String = "")
 
     fun getActiveStreamSession(context: Context): ActiveStreamInfo? {
         val pairingId = KinGuardPrefs.getPairingId(context)
@@ -359,7 +423,8 @@ object KinGuardFirestoreClient {
         val mode = fields.optJSONObject("mode")?.optString("stringValue", "camera") ?: "camera"
         val status = fields.optJSONObject("status")?.optString("stringValue", "idle") ?: "idle"
         val facing = fields.optJSONObject("cameraFacing")?.optString("stringValue", "environment") ?: "environment"
-        return ActiveStreamInfo(mode, status, facing)
+        val updateTime = doc.optString("updateTime", "")
+        return ActiveStreamInfo(mode, status, facing, updateTime)
     }
 
     fun updateLiveStreamStatus(context: Context, status: String): Boolean {

@@ -48,7 +48,8 @@ interface ParentLiveMonitorPanelProps {
 }
 
 function base64ToArrayBuffer(b64: string): ArrayBuffer {
-  const bin = window.atob(b64);
+  const clean = b64.replace(/\s+/g, '');
+  const bin = window.atob(clean);
   const len = bin.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
@@ -146,7 +147,7 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 64;
       const gain = ctx.createGain();
-      gain.gain.value = isMuted ? 0 : 1;
+      gain.gain.value = isMuted ? 0 : 1.35;
       analyser.connect(gain);
       gain.connect(ctx.destination);
 
@@ -164,7 +165,7 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
       };
       audioMeterRafRef.current = window.requestAnimationFrame(tick);
     } else if (nativeGainRef.current) {
-      nativeGainRef.current.gain.value = isMuted ? 0 : 1;
+      nativeGainRef.current.gain.value = isMuted ? 0 : 1.35;
     }
     return ctx;
   }, [isMuted]);
@@ -228,10 +229,18 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
     const ctx = ensureNativeAudioEngine();
     if (!ctx || !nativeAnalyserRef.current) return;
 
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {
-        setNeedsUserPlayGesture(true);
-      });
+    if (ctx.state !== 'running') {
+      setNeedsUserPlayGesture(true);
+      void ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === 'running') {
+            setNeedsUserPlayGesture(false);
+          }
+        })
+        .catch(() => {
+          setNeedsUserPlayGesture(true);
+        });
     }
 
     let cancelled = false;
@@ -246,8 +255,8 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
         src.connect(nativeAnalyserRef.current);
 
         const now = ctx.currentTime;
-        if (nextAudioTimeRef.current < now || nextAudioTimeRef.current > now + 1.5) {
-          nextAudioTimeRef.current = now + 0.04;
+        if (nextAudioTimeRef.current < now - 0.05 || nextAudioTimeRef.current > now + 2.5) {
+          nextAudioTimeRef.current = now + 0.05;
         }
         src.start(nextAudioTimeRef.current);
         nextAudioTimeRef.current += audioBuf.duration;
@@ -271,10 +280,26 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
     stopNativeAudioEngine,
   ]);
 
+  // Auto-resume suspended AudioContext on any tap while a live stream is active
+  useEffect(() => {
+    if (!isStreamActive || !needsUserPlayGesture) return;
+    const unlock = () => {
+      void attemptMediaPlayback();
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, [isStreamActive, needsUserPlayGesture, attemptMediaPlayback]);
+
   // Update GainNode mute state immediately
   useEffect(() => {
     if (nativeGainRef.current) {
-      nativeGainRef.current.gain.value = isMuted ? 0 : 1;
+      nativeGainRef.current.gain.value = isMuted ? 0 : 1.35;
     }
   }, [isMuted]);
 
@@ -502,13 +527,14 @@ export const ParentLiveMonitorPanel: React.FC<ParentLiveMonitorPanelProps> = ({
           `Switching ${childLabel} to ${nextFacing === 'environment' ? 'Rear' : 'Front'} camera…`
         );
       } catch (err) {
+        setSwitchingCamera(false);
         setStreamError(
           err instanceof Error && err.message
             ? err.message
             : 'Unable to send camera switch command.'
         );
       } finally {
-        window.setTimeout(() => setSwitchingCamera(false), 2200);
+        window.setTimeout(() => setSwitchingCamera(false), 2600);
       }
     } else {
       onStatusToast(
