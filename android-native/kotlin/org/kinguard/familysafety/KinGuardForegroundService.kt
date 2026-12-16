@@ -545,7 +545,7 @@ class KinGuardForegroundService : Service() {
      */
     private fun scheduleNextCommandPoll(delaySec: Long) {
         commandTask?.cancel(false)
-        commandTask = executor.schedule({
+        commandTask = executor.schedule(Runnable {
             try {
                 runCommandPollCycle()
             } finally {
@@ -568,7 +568,7 @@ class KinGuardForegroundService : Service() {
      */
     private fun scheduleNextLocationPush(delaySec: Long) {
         locationTask?.cancel(false)
-        locationTask = executor.schedule({
+        locationTask = executor.schedule(Runnable {
             try {
                 if (KinGuardPrefs.isAllowLocation(this)) {
                     fetchAndPublishLocationNow(forceImmediate = false)
@@ -801,7 +801,7 @@ class KinGuardForegroundService : Service() {
 
         // Strict 6-second race deadline so locked indoor phones never stay stuck on "Fetching..."
         if (!executor.isShutdown) {
-            executor.schedule({
+            executor.schedule(Runnable {
                 if (!resolved.get()) {
                     try {
                         cts.cancel()
@@ -815,17 +815,19 @@ class KinGuardForegroundService : Service() {
         // Race 1: Parallel LocationManager GPS/Network single fix on background looper
         try {
             val looper = locThread?.looper ?: Looper.getMainLooper()
-            val listener = LocationListener { loc ->
-                if (!resolved.get()) {
-                    removeOneShot()
-                    publishLocObj(loc)
+            val listener = object : LocationListener {
+                override fun onLocationChanged(loc: Location) {
+                    if (!resolved.get()) {
+                        removeOneShot()
+                        publishLocObj(loc)
+                    }
                 }
             }
             oneShotListener = listener
-            if (lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true) {
+            if (lm != null && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 0L, 0f, listener, looper)
             }
-            if (fineOk && lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
+            if (fineOk && lm != null && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener, looper)
             }
         } catch (_: Exception) {

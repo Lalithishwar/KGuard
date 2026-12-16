@@ -157,7 +157,7 @@ class KinGuardBackgroundMediaStreamer(
         pendingCameraRetryTask?.cancel(false)
         stopCameraResources()
         if (running.get() && currentMode == "camera") {
-            pendingCameraRetryTask = controlExecutor.schedule({
+            pendingCameraRetryTask = controlExecutor.schedule(Runnable {
                 synchronized(this@KinGuardBackgroundMediaStreamer) {
                     if (running.get() && currentMode == "camera" && cameraSessionGeneration.get() == gen) {
                         startCameraCapture()
@@ -182,7 +182,7 @@ class KinGuardBackgroundMediaStreamer(
         }
         onNeedFgsRefresh()
         pendingCameraRetryTask?.cancel(false)
-        pendingCameraRetryTask = controlExecutor.schedule({
+        pendingCameraRetryTask = controlExecutor.schedule(Runnable {
             synchronized(this@KinGuardBackgroundMediaStreamer) {
                 if (running.get() && currentMode == "camera" && cameraSessionGeneration.get() == gen) {
                     stopCameraResources()
@@ -610,7 +610,7 @@ class KinGuardBackgroundMediaStreamer(
             val rowStart = row * yRowStride
             for (col in 0 until width) {
                 val idx = rowStart + col * yPixelStride
-                nv21[pos++] = if (idx in 0 until yCap) yBuf.get(idx) else 0
+                nv21[pos++] = if (idx in 0 until yCap) yBuf.get(idx) else 0.toByte()
             }
         }
 

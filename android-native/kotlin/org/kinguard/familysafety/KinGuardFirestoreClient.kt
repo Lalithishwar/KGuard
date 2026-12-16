@@ -117,7 +117,7 @@ object KinGuardFirestoreClient {
             }
 
             val payload = JSONObject().put("writes", JSONArray().put(writeObj))
-            conn = (URL(COMMIT_URL).openConnection() as HttpURLConnection).apply {
+            val activeConn = (URL(COMMIT_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 12000
                 readTimeout = 12000
@@ -125,13 +125,13 @@ object KinGuardFirestoreClient {
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Content-Type", "application/json")
             }
-            OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
-            val code = conn.responseCode
+            conn = activeConn
+            OutputStreamWriter(activeConn.outputStream).use { it.write(payload.toString()) }
+            val code = activeConn.responseCode
             if (code == 401 && allowRetryAuth) {
-                conn.disconnect()
-                conn = null
-                if (getValidIdToken(context, forceRefresh = true) != null) {
-                    return commitWrite(
+                activeConn.disconnect()
+                return if (getValidIdToken(context, forceRefresh = true) != null) {
+                    commitWrite(
                         context,
                         relativeDocPath,
                         fields,
@@ -140,6 +140,8 @@ object KinGuardFirestoreClient {
                         skipIfExists,
                         allowRetryAuth = false
                     )
+                } else {
+                    false
                 }
             }
             if (code == 429) {
@@ -149,7 +151,7 @@ object KinGuardFirestoreClient {
             }
             val ok = code in 200..299
             if (!ok) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                val err = activeConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
                 Log.w(TAG, "Commit failed ($code) for $relativeDocPath: $err")
             }
             ok
@@ -169,18 +171,20 @@ object KinGuardFirestoreClient {
         val token = getValidIdToken(context, forceRefresh = false) ?: return null
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+            val activeConn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10000
                 readTimeout = 10000
                 setRequestProperty("Authorization", "Bearer $token")
             }
-            val code = conn.responseCode
+            conn = activeConn
+            val code = activeConn.responseCode
             if (code == 401 && allowRetryAuth) {
-                conn.disconnect()
-                conn = null
-                if (getValidIdToken(context, forceRefresh = true) != null) {
-                    return httpGetJson(context, fullUrl, allowRetryAuth = false)
+                activeConn.disconnect()
+                return if (getValidIdToken(context, forceRefresh = true) != null) {
+                    httpGetJson(context, fullUrl, allowRetryAuth = false)
+                } else {
+                    null
                 }
             }
             if (code == 429) {
@@ -189,7 +193,7 @@ object KinGuardFirestoreClient {
                 return null
             }
             if (code in 200..299) {
-                val resp = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                val resp = BufferedReader(InputStreamReader(activeConn.inputStream)).use { it.readText() }
                 JSONObject(resp)
             } else {
                 null
@@ -221,7 +225,7 @@ object KinGuardFirestoreClient {
         return try {
             val queryUrl = "https://firestore.googleapis.com/v1/$DOC_BASE/$parentRelativePath:runQuery"
             val body = JSONObject().put("structuredQuery", structuredQuery).toString()
-            conn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
+            val activeConn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 10000
@@ -229,13 +233,15 @@ object KinGuardFirestoreClient {
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Content-Type", "application/json")
             }
-            OutputStreamWriter(conn.outputStream).use { it.write(body) }
-            val code = conn.responseCode
+            conn = activeConn
+            OutputStreamWriter(activeConn.outputStream).use { it.write(body) }
+            val code = activeConn.responseCode
             if (code == 401 && allowRetryAuth) {
-                conn.disconnect()
-                conn = null
-                if (getValidIdToken(context, forceRefresh = true) != null) {
-                    return runStructuredQuery(context, parentRelativePath, structuredQuery, allowRetryAuth = false)
+                activeConn.disconnect()
+                return if (getValidIdToken(context, forceRefresh = true) != null) {
+                    runStructuredQuery(context, parentRelativePath, structuredQuery, allowRetryAuth = false)
+                } else {
+                    null
                 }
             }
             if (code == 429) {
@@ -244,7 +250,7 @@ object KinGuardFirestoreClient {
                 return null
             }
             if (code in 200..299) {
-                val resp = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                val resp = BufferedReader(InputStreamReader(activeConn.inputStream)).use { it.readText() }
                 JSONArray(resp)
             } else {
                 null

@@ -181,6 +181,9 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     // Regression guard: nullable NotificationManager (as? NotificationManager) must use safe calls
     assert.equal(fgsKt.includes('nm.notify('), false, 'Must use nm?.notify(...) on nullable NotificationManager');
     assert.equal(fgsKt.includes('nm.cancel('), false, 'Must use nm?.cancel(...) on nullable NotificationManager');
+    // Regression guard: never dereference nullable HttpURLConnection after assigning conn = null
+    assert.equal(fsClientKt.includes('conn = null'), false, 'Must keep non-null activeConn reference instead of reassigning nullable conn');
+    assert.equal(streamerKt.includes('else 0\n'), false, 'Must use 0.toByte() instead of Int literal 0 in Byte expression');
   } finally {
     fs.rmSync(androidDir, { recursive: true, force: true });
   }
