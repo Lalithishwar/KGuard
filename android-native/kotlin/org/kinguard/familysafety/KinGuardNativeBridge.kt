@@ -120,6 +120,11 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
                 KinGuardPrefs.saveKnownPhoneDigits(ctx, digits)
             }
 
+            try {
+                KinGuardDeviceAdminReceiver.syncDeviceOwnerPolicy(ctx)
+            } catch (_: Exception) {
+            }
+
             KinGuardForegroundService.start(ctx)
             true
         } catch (_: Exception) {
@@ -163,6 +168,10 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
                 allowMessages = KinGuardPrefs.isAllowMessages(ctx),
                 allowAppUsage = KinGuardPrefs.isAllowAppUsage(ctx)
             )
+            try {
+                KinGuardDeviceAdminReceiver.syncDeviceOwnerPolicy(ctx)
+            } catch (_: Exception) {
+            }
             true
         } catch (_: Exception) {
             false
@@ -191,6 +200,26 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
                 }
                 true
             }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun releaseDeviceOwnerWithPin(pin: String): Boolean {
+        return try {
+            val pairingId = KinGuardPrefs.getPairingId(ctx)
+            val expectedHash = KinGuardPrefs.getGuardianPinHash(ctx)
+            if (expectedHash.isBlank()) return false
+            if (!KinGuardPrefs.verifyGuardianPin(pin.trim(), pairingId, expectedHash)) {
+                return false
+            }
+            val dpm = ctx.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager ?: return false
+            if (!dpm.isDeviceOwnerApp(ctx.packageName)) return false
+            KinGuardDeviceAdminReceiver.applyDeviceOwnerProtections(ctx, locked = false)
+            @Suppress("DEPRECATION")
+            dpm.clearDeviceOwnerApp(ctx.packageName)
+            true
         } catch (_: Exception) {
             false
         }
@@ -339,6 +368,7 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
 
         val dpm = ctx.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
         val deviceAdmin = dpm?.isAdminActive(ComponentName(ctx, KinGuardDeviceAdminReceiver::class.java)) == true
+        val deviceOwner = dpm?.isDeviceOwnerApp(ctx.packageName) == true
 
         val enabledNotifListeners = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: ""
         val notificationListener = enabledNotifListeners.contains(ctx.packageName)
@@ -359,6 +389,7 @@ class KinGuardNativeBridge(private val activity: MainActivity) {
             .put("postNotifications", postNotifications)
             .put("batteryUnrestricted", batteryUnrestricted)
             .put("deviceAdmin", deviceAdmin)
+            .put("deviceOwner", deviceOwner)
             .put("notificationListener", notificationListener)
             .put("accessibility", accessibility)
             .put("usageStats", usageStats)

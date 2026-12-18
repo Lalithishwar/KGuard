@@ -186,6 +186,41 @@ test('applyNativeAndroid copies all 10 Kotlin services, XML configs, removes Mai
     // Regression guard: never dereference nullable HttpURLConnection after assigning conn = null
     assert.equal(fsClientKt.includes('conn = null'), false, 'Must keep non-null activeConn reference instead of reassigning nullable conn');
     assert.equal(streamerKt.includes('else 0\n'), false, 'Must use 0.toByte() instead of Int literal 0 in Byte expression');
+
+    // Anti-Tamper, Permission Controller, Uninstall PIN Screen & optional Device Owner guards
+    const blockerKt = fs.readFileSync(path.join(pkgDir, 'KinGuardAppBlockerService.kt'), 'utf8');
+    assert.ok(blockerKt.includes('com.google.android.permissioncontroller'), 'Blocker must monitor Google PermissionController');
+    assert.ok(blockerKt.includes('com.android.permissioncontroller'), 'Blocker must monitor AOSP PermissionController');
+    assert.ok(blockerKt.includes('com.samsung.android.app.settings'), 'Blocker must monitor Samsung Settings');
+    assert.ok(blockerKt.includes('Sorry to see you go'), 'Blocker must show Sorry to see you go prompt');
+    assert.ok(blockerKt.includes("don't allow"), 'Blocker must detect permission revoke buttons');
+    assert.ok(blockerKt.includes('depth > 14'), 'Blocker must scan deeply for Samsung One UI node trees');
+    assert.ok(blockerKt.includes('tamperBypassUntilMs'), 'Blocker must honor 5-minute Parent PIN bypass window');
+    assert.ok(blockerKt.includes('SETTINGS_COOLDOWN_MS = 10_000L'), 'Blocker must enforce 10-second Settings cooldown after tamper attempt');
+    assert.ok(blockerKt.includes('TAMPER_DEBOUNCE_MS = 180L'), 'Blocker must use fast 180ms anti-tamper debounce');
+    assert.ok(blockerKt.includes('deactivate and uninstall'), 'Blocker must immediately catch Samsung Deactivate and uninstall popup');
+    assert.ok(blockerKt.includes('GLOBAL_ACTION_BACK'), 'Blocker must dismiss open popup/dialog with BACK before going HOME');
+    assert.ok(blockerKt.includes('val activeWindows = windows'), 'Blocker must scan interactive windows for Samsung bottom sheets');
+
+    const accXml = fs.readFileSync(path.join(resDir, 'xml', 'accessibility_service_config.xml'), 'utf8');
+    assert.ok(accXml.includes('notificationTimeout="100"'), 'Accessibility config must use fast 100ms notificationTimeout');
+
+    const adminKt = fs.readFileSync(path.join(pkgDir, 'KinGuardDeviceAdminReceiver.kt'), 'utf8');
+    assert.ok(adminKt.includes('isDeviceOwnerApp'), 'Device Admin receiver must guard Device Owner APIs with isDeviceOwnerApp');
+    assert.ok(adminKt.includes('setUninstallBlocked'), 'Device Owner must block uninstall when locked');
+    assert.ok(adminKt.includes('setPermissionGrantState'), 'Device Owner must lock core runtime permissions when locked');
+    assert.ok(adminKt.includes('DISALLOW_SAFE_BOOT'), 'Device Owner must block Safe Mode when locked');
+    assert.ok(adminKt.includes('DISALLOW_APPS_CONTROL'), 'Device Owner must block Force Stop / Clear Data when locked');
+
+    const lockKt = fs.readFileSync(path.join(pkgDir, 'KinGuardLockActivity.kt'), 'utf8');
+    assert.ok(lockKt.includes('5L * 60L * 1000L'), 'Lock screen must grant a 5-minute bypass window on valid Parent PIN');
+    assert.ok(lockKt.includes('settingsCooldownUntilMs = 0L'), 'Lock screen must clear Settings cooldown on valid Parent PIN');
+    assert.ok(lockKt.includes('"tamper"'), 'Lock screen must send tamper signal on wrong PIN or dismissal');
+    assert.ok(lockKt.includes('sendTamperSignalAsync'), 'Lock screen must use non-canceled executor for tamper alerts');
+    assert.equal(lockKt.includes('ioExecutor.shutdownNow()'), false, 'Lock screen must not kill pending tamper alerts on finish()');
+
+    assert.ok(bridgeKt.includes('"deviceOwner"'), 'Native bridge must report deviceOwner status');
+    assert.ok(bridgeKt.includes('releaseDeviceOwnerWithPin'), 'Native bridge must expose PIN-gated Device Owner release');
   } finally {
     fs.rmSync(androidDir, { recursive: true, force: true });
   }

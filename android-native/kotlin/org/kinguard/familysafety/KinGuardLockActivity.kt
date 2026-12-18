@@ -36,13 +36,15 @@ class KinGuardLockActivity : Activity() {
         const val EXTRA_DETAIL = "extra_detail"
         const val EXTRA_BLOCKED_PKG = "extra_blocked_pkg"
         const val EXTRA_IS_TAMPER = "extra_is_tamper"
+
+        private val signalExecutor = Executors.newSingleThreadExecutor()
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var countdownView: TextView? = null
     private var statusView: TextView? = null
     private var isTamperLock = false
+    private var tamperAlertSentOnLeave = false
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -149,7 +151,7 @@ class KinGuardLockActivity : Activity() {
         }
 
         val unlockBtn = Button(this).apply {
-            text = "Unlock with Guardian PIN"
+            text = if (isTamperLock) "Unlock for 5 Minutes" else "Unlock with Guardian PIN"
             isAllCaps = false
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
@@ -179,16 +181,34 @@ class KinGuardLockActivity : Activity() {
                     if (isTamperLock) {
                         // Allow 5-minute parent maintenance window in Android Settings
                         KinGuardAppBlockerService.tamperBypassUntilMs = System.currentTimeMillis() + 5L * 60L * 1000L
+                        KinGuardAppBlockerService.settingsCooldownUntilMs = 0L
+                        tamperAlertSentOnLeave = true
+                        try {
+                            KinGuardDeviceAdminReceiver.applyDeviceOwnerProtections(
+                                this@KinGuardLockActivity,
+                                locked = false
+                            )
+                        } catch (_: Exception) {
+                        }
+                        statusView?.setTextColor(Color.parseColor("#34D399"))
+                        statusView?.text = "Parent PIN verified! Settings & Uninstall unlocked for 5 minutes."
                     } else {
                         val lockToken = "$pairingId:${KinGuardPrefs.getInstantLockUntilMs(this@KinGuardLockActivity)}:${KinGuardPrefs.getBedtimeStart(this@KinGuardLockActivity)}"
                         KinGuardPrefs.setLocalBypassToken(this@KinGuardLockActivity, lockToken)
+                        statusView?.setTextColor(Color.parseColor("#34D399"))
+                        statusView?.text = "Guardian PIN verified! Unlocking..."
                     }
-                    statusView?.setTextColor(Color.parseColor("#34D399"))
-                    statusView?.text = "Guardian PIN verified! Unlocking..."
-                    handler.postDelayed({ finish() }, 350L)
+                    handler.postDelayed({ finish() }, 450L)
                 } else {
                     statusView?.setTextColor(Color.parseColor("#F87171"))
-                    statusView?.text = "Incorrect Guardian PIN. Please try again."
+                    if (isTamperLock) {
+                        statusView?.text = "Incorrect Parent PIN. Your parent has been alerted."
+                        sendTamperSignalAsync(
+                            "Failed Parent PIN attempt on ${KinGuardPrefs.getChildLabel(this@KinGuardLockActivity)} while trying to uninstall or change KinGuard settings."
+                        )
+                    } else {
+                        statusView?.text = "Incorrect Guardian PIN. Please try again."
+                    }
                     pinInput.setText("")
                 }
             }
@@ -213,9 +233,9 @@ class KinGuardLockActivity : Activity() {
             setOnClickListener {
                 isEnabled = false
                 text = "Sending Emergency SOS..."
-                ioExecutor.execute {
+                signalExecutor.execute {
                     val sent = KinGuardFirestoreClient.sendChildSignal(
-                        this@KinGuardLockActivity,
+                        this@KinGuardLockActivity.applicationContext,
                         "sos",
                         "Emergency SOS triggered from KinGuard Lock Screen!"
                     )
@@ -249,6 +269,9 @@ class KinGuardLockActivity : Activity() {
                 dp(44)
             )
             setOnClickListener {
+                if (isTamperLock) {
+                    sendTamperLeaveAlertOnce()
+                }
                 val homeIntent = Intent(Intent.ACTION_MAIN).apply {
                     addCategory(Intent.CATEGORY_HOME)
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
@@ -275,7 +298,26 @@ class KinGuardLockActivity : Activity() {
         handler.postDelayed(tickRunnable, 1000L)
     }
 
+    private fun sendTamperSignalAsync(message: String) {
+        val appCtx = applicationContext
+        signalExecutor.execute {
+            KinGuardFirestoreClient.sendChildSignal(appCtx, "tamper", message)
+        }
+    }
+
+    private fun sendTamperLeaveAlertOnce() {
+        if (tamperAlertSentOnLeave) return
+        tamperAlertSentOnLeave = true
+        sendTamperSignalAsync(
+            "Blocked unauthorized attempt to access KinGuard settings or uninstall on ${KinGuardPrefs.getChildLabel(this)}."
+        )
+    }
+
     private fun updateCountdown() {
+        if (isTamperLock) {
+            countdownView?.text = ""
+            return
+        }
         val until = KinGuardPrefs.getInstantLockUntilMs(this)
         val remaining = until - System.currentTimeMillis()
         if (remaining > 0L) {
@@ -286,7 +328,7 @@ class KinGuardLockActivity : Activity() {
         } else {
             val start = KinGuardPrefs.getBedtimeStart(this)
             val end = KinGuardPrefs.getBedtimeEnd(this)
-            if (!isTamperLock && start.isNotBlank() && end.isNotBlank() && KinGuardPrefs.isDowntimeActiveNow(this)) {
+            if (start.isNotBlank() && end.isNotBlank() && KinGuardPrefs.isDowntimeActiveNow(this)) {
                 countdownView?.text = "Scheduled Bedtime: $start – $end"
             } else {
                 countdownView?.text = ""
@@ -296,6 +338,9 @@ class KinGuardLockActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (isTamperLock) {
+            sendTamperLeaveAlertOnce()
+        }
         // Keep lock screen active until Guardian PIN or Home Screen is chosen
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
@@ -306,7 +351,6 @@ class KinGuardLockActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(tickRunnable)
-        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 

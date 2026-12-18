@@ -172,7 +172,9 @@ interface NavigatorWithContacts extends Navigator {
 
 type PendingProtectedAction =
   | { kind: 'stop_supervision' }
-  | { kind: 'disable_permission'; key: keyof PermissionsState; label: string };
+  | { kind: 'disable_permission'; key: keyof PermissionsState; label: string }
+  | { kind: 'disable_folder'; folderId: string; folderName: string }
+  | { kind: 'remove_contact'; contactId: string; name: string };
 
 export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   syncMode,
@@ -785,7 +787,11 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         const actionDesc =
           protectedAction.kind === 'stop_supervision'
             ? 'stop supervision / uninstall'
-            : `turn off ${protectedAction.label}`;
+            : protectedAction.kind === 'disable_permission'
+              ? `turn off ${protectedAction.label}`
+              : protectedAction.kind === 'disable_folder'
+                ? `hide shared folder "${protectedAction.folderName}"`
+                : `remove contact "${protectedAction.name}"`;
         setPinError('Incorrect Parent Guardian PIN. Your parent has been alerted.');
         await onSendSignal(
           'tamper',
@@ -797,7 +803,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
       if (protectedAction.kind === 'stop_supervision') {
         setProtectedAction(null);
         await onStopSupervision();
-      } else {
+      } else if (protectedAction.kind === 'disable_permission') {
         const next: PermissionsState = {
           ...buildCurrentPermissions(),
           [protectedAction.key]: false,
@@ -805,6 +811,16 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
         setProtectedAction(null);
         await onUpdatePermissions(next, batteryLevel);
         showToast(`${protectedAction.label} turned off with Parent PIN.`);
+      } else if (protectedAction.kind === 'disable_folder') {
+        const { folderId, folderName } = protectedAction;
+        setProtectedAction(null);
+        await onToggleFolder(folderId, false);
+        showToast(`Folder "${folderName}" set to Private with Parent PIN.`);
+      } else {
+        const { contactId, name } = protectedAction;
+        setProtectedAction(null);
+        await onRemoveContact(contactId);
+        showToast(`Removed contact "${name}" with Parent PIN.`);
       }
     } catch (err) {
       setPinError(getFriendlySyncError(err, 'Could not verify PIN right now.'));
@@ -916,6 +932,12 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   };
 
   const handleSafeRemoveContact = async (contactId: string, name: string) => {
+    if (isPinLocked) {
+      setPinEntry('');
+      setPinError(null);
+      setProtectedAction({ kind: 'remove_contact', contactId, name });
+      return;
+    }
     try {
       await onRemoveContact(contactId);
       showToast(`Removed contact "${name}".`);
@@ -1076,6 +1098,12 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
   };
 
   const handleSafeToggleFolder = async (folderId: string, folderName: string, nextShared: boolean) => {
+    if (!nextShared && isPinLocked) {
+      setPinEntry('');
+      setPinError(null);
+      setProtectedAction({ kind: 'disable_folder', folderId, folderName });
+      return;
+    }
     try {
       await onToggleFolder(folderId, nextShared);
       showToast(
@@ -1181,6 +1209,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
 
       {isNativeApk && (() => {
         const ps = getNativePermissionsStatus();
+        const antiTamperRequired = Boolean(session.tamperLockEnabled || session.uninstallLockRequired);
         const needsCriticalBgSetup = Boolean(
           ps &&
             (!ps.fineLocation ||
@@ -1188,10 +1217,14 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
               !ps.camera ||
               !ps.audio ||
               !ps.overlay ||
-              !ps.batteryUnrestricted)
+              !ps.batteryUnrestricted ||
+              (antiTamperRequired && (!ps.deviceAdmin || !ps.accessibility)))
         );
         return needsCriticalBgSetup ? (
-          <NativeAndroidSetupCard onStatusToast={(msg) => showToast(msg)} />
+          <NativeAndroidSetupCard
+            antiTamperActive={antiTamperRequired}
+            onStatusToast={(msg) => showToast(msg)}
+          />
         ) : null;
       })()}
 
@@ -1270,6 +1303,7 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
 
       {isNativeApk && (() => {
         const ps = getNativePermissionsStatus();
+        const antiTamperRequired = Boolean(session.tamperLockEnabled || session.uninstallLockRequired);
         const needsCriticalBgSetup = Boolean(
           ps &&
             (!ps.fineLocation ||
@@ -1277,10 +1311,14 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
               !ps.camera ||
               !ps.audio ||
               !ps.overlay ||
-              !ps.batteryUnrestricted)
+              !ps.batteryUnrestricted ||
+              (antiTamperRequired && (!ps.deviceAdmin || !ps.accessibility)))
         );
         return !needsCriticalBgSetup ? (
-          <NativeAndroidSetupCard onStatusToast={(msg) => showToast(msg)} />
+          <NativeAndroidSetupCard
+            antiTamperActive={antiTamperRequired}
+            onStatusToast={(msg) => showToast(msg)}
+          />
         ) : null;
       })()}
 
@@ -2000,7 +2038,11 @@ export const ChildDashboard: React.FC<ChildDashboardProps> = ({
               <p className="text-sm text-[#4B5563] leading-relaxed">
                 {protectedAction.kind === 'stop_supervision'
                   ? `Enter ${session.parentLabel}'s Guardian PIN to stop supervision. Wrong attempts notify your parent immediately.`
-                  : `Enter ${session.parentLabel}'s Guardian PIN to turn off ${protectedAction.label}.`}
+                  : protectedAction.kind === 'disable_permission'
+                    ? `Enter ${session.parentLabel}'s Guardian PIN to turn off ${protectedAction.label}.`
+                    : protectedAction.kind === 'disable_folder'
+                      ? `Enter ${session.parentLabel}'s Guardian PIN to stop sharing folder "${protectedAction.folderName}".`
+                      : `Enter ${session.parentLabel}'s Guardian PIN to remove contact "${protectedAction.name}".`}
               </p>
             </div>
 

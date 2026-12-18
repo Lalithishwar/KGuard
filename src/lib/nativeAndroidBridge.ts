@@ -18,6 +18,7 @@ export interface NativePermissionsStatus {
   postNotifications: boolean;
   batteryUnrestricted: boolean;
   deviceAdmin: boolean;
+  deviceOwner?: boolean;
   notificationListener: boolean;
   accessibility: boolean;
   usageStats: boolean;
@@ -66,6 +67,7 @@ export interface KinGuardNativeBridge {
   clearAuthSession?: () => boolean;
   enforceOsLock?: (lockedUntilMs: number, hiddenPackagesJson: string) => boolean | Promise<boolean>;
   enableDeviceAdminUninstallLock?: (enabled: boolean) => boolean | Promise<boolean>;
+  releaseDeviceOwnerWithPin?: (pin: string) => boolean;
   readDeviceCallLogsJson?: (limit: number) => string;
   readDeviceCallLogs?: (limit?: number) => Promise<ParsedCallRecord[]>;
   readDeviceContactsJson?: (limit: number) => string;
@@ -187,6 +189,17 @@ export async function toggleNativeUninstallLock(enabled: boolean): Promise<boole
   }
   try {
     return Boolean(await window.KinGuardNative.enableDeviceAdminUninstallLock(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function releaseNativeDeviceOwnerWithPin(pin: string): boolean {
+  if (typeof window === 'undefined' || !window.KinGuardNative?.releaseDeviceOwnerWithPin) {
+    return false;
+  }
+  try {
+    return Boolean(window.KinGuardNative.releaseDeviceOwnerWithPin(pin));
   } catch {
     return false;
   }

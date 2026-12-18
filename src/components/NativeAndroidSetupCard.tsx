@@ -20,10 +20,12 @@ import {
 } from '../lib/nativeAndroidBridge';
 
 interface NativeAndroidSetupCardProps {
+  antiTamperActive?: boolean;
   onStatusToast: (msg: string) => void;
 }
 
 export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
+  antiTamperActive = false,
   onStatusToast,
 }) => {
   const [status, setStatus] = useState<NativePermissionsStatus | null>(() =>
@@ -118,8 +120,8 @@ export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
     },
     {
       key: 'accessibility',
-      title: 'OS App Blocker & Study Lock (Accessibility)',
-      subtitle: 'Locks hidden apps, bedtime downtime & protects Settings with Guardian PIN.',
+      title: 'OS App Blocker & Settings Guard (Accessibility)',
+      subtitle: 'Blocks hidden apps, bedtime downtime & catches Settings → Apps → KinGuard Permissions / Uninstall with the Parent PIN screen.',
       granted: status.accessibility,
       icon: Lock,
       actionLabel: 'Enable Service',
@@ -179,6 +181,34 @@ export const NativeAndroidSetupCard: React.FC<NativeAndroidSetupCardProps> = ({
           Refresh Status
         </button>
       </div>
+
+      {status.deviceOwner && (
+        <div
+          role="status"
+          className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-medium flex items-center gap-2"
+        >
+          <ShieldCheck className="w-4 h-4 text-[#15803D] shrink-0" />
+          <span>Device Owner Active — Permissions &amp; Uninstall Locked by Android OS</span>
+        </div>
+      )}
+
+      {antiTamperActive && (!status.accessibility || !status.deviceAdmin) && (
+        <div
+          role="alert"
+          className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2"
+        >
+          <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <span>
+            <strong>Anti-Tamper needs OS protection:</strong> Turn on{' '}
+            {!status.accessibility && !status.deviceAdmin
+              ? 'both Accessibility (Settings Guard) and Device Admin (Uninstall Lock)'
+              : !status.accessibility
+                ? 'Accessibility (Settings Guard)'
+                : 'Device Admin (Uninstall Lock)'}{' '}
+            below so Android Settings → Permissions &amp; Uninstall are guarded by your Parent PIN.
+          </span>
+        </div>
+      )}
 
       <div className="divide-y divide-[#F1F5F9]">
         {items.map((item) => {
